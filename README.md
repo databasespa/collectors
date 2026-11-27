@@ -155,3 +155,11 @@ Environment: `MYSQL_PWD`, `MYSQL_HOST`, `NO_COLOR`.
 - Audits never run on their own.
 - `--redact` removes host names and statement text before you share a bundle.
 - Avoid `MYSQL_PWD` on shared hosts: it is visible in the process list.
+
+## License
+
+Copyright 2026 Database SPA.
+
+Licensed under the [Apache License, Version 2.0](LICENSE). You may use,
+modify and redistribute the collectors, including commercially, as long as
+you keep the license and the [NOTICE](NOTICE) file.
