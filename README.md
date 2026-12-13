@@ -42,6 +42,15 @@ The collectors can be used in different database administration and performance 
 
 The collected data can be analyzed manually, integrated into your own diagnostic workflows or shared with database experts for further evaluation.
 
+## Requirements
+
+- Linux environment with Bash.
+- Network connectivity to the database server.
+- Appropriate database client installed (`mysql` or `mongosh`).
+- Database credentials with the required read-only privileges.
+
+See the database-specific README files for detailed requirements.
+
 ## Quick start
 
 ```bash
@@ -67,11 +76,16 @@ go/       planned
 Every implementation of a collector writes the same bundle format, so a
 bundle reads the same whichever version produced it.
 
-## Safety
+## Safety and privacy
 
-- Read-only: status, configuration and metadata queries only.
-- The security and schema audits run only when you pick them.
-- `--redact` hashes host names before you share a bundle.
+The collectors are designed to minimize their impact on production database environments.
+
+- **Read-only:** Database collection uses read-only operations and does not modify application data or database structures.
+- **Optional audits:** Security and schema audits are executed only when explicitly selected.
+- **Data redaction:** The `--redact` option hashes host names before sharing a diagnostic bundle.
+- **Transparent collection:** The scripts are open source, allowing you to inspect exactly what is collected.
+
+Always review the contents of a diagnostic bundle before sharing it, especially when working with production environments or sensitive infrastructure.
 
 ## License
 
