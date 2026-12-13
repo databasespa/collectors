@@ -1,0 +1,29 @@
+# Collector output: bundles and in-progress run data
+*.tar.gz
+*.ndjson
+*.ndjson.gz
+mysql_*.json
+mongodb_*.json
+.collector_state
+.pair/
+session/
+.timeseries_runner.log
+.pair_finalizer.log
+manifest.json
+.collector_state.json
+.innodb_events_*
+*.pid
+
+# Credentials
+.my.cnf
+*.cnf
+.env
+*.env
+.mdb_uri
+
+# OS and editor files
+.DS_Store
+*.swp
+*~
+.idea/
+.vscode/
