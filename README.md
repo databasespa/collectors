@@ -14,6 +14,34 @@ review. They never write to the server and never run DDL.
 Each folder has its own README with modes, privileges, options and the
 contents of the bundle.
 
+## Why these collectors?
+
+Database performance troubleshooting often starts with collecting information from multiple sources, database status variables, configuration settings, operating system metrics and performance statistics.
+
+These open-source collectors simplify that process by gathering relevant diagnostic information into a structured, portable archive that can be reviewed by DBAs and database performance specialists.
+
+The goal is to make database diagnostics easier, more consistent and repeatable.
+
+**Key principles:**
+
+- **Read-only collection:** Collect diagnostic information without modifying database structures or data.
+- **Lightweight:** Gather relevant information without introducing unnecessary overhead.
+- **Portable:** Package collected information into a compressed archive for easy transfer and analysis.
+- **Transparent:** Open-source scripts that allow you to inspect what is being collected.
+- **Practical:** Designed for database health checks, performance troubleshooting and configuration reviews.
+
+## Typical use cases
+
+The collectors can be used in different database administration and performance assessment scenarios:
+
+- **Database health checks:** Gather information needed to evaluate database configuration, workload and overall health.
+- **Performance troubleshooting:** Collect metrics and diagnostic information to investigate performance bottlenecks.
+- **Configuration reviews:** Review database settings and identify potential configuration improvements.
+- **Periodic assessments:** Repeat data collection over time to understand workload patterns and identify changes.
+- **Expert analysis:** Prepare diagnostic data for review by internal DBA teams or external database performance specialists.
+
+The collected data can be analyzed manually, integrated into your own diagnostic workflows or shared with database experts for further evaluation.
+
 ## Quick start
 
 ```bash
@@ -52,3 +80,14 @@ Copyright 2026 Database SPA.
 Licensed under the [Apache License, Version 2.0](LICENSE). You may use,
 modify and redistribute the collectors, including commercially, as long as
 you keep the license and the [NOTICE](NOTICE) file.
+
+
+## Need help analyzing your database?
+
+These collectors are part of the Database Spa open-source toolkit.
+
+If you need help interpreting the collected metrics, identifying performance bottlenecks, reviewing database configuration or improving database reliability, check out our professional database health checks and performance reviews.
+
+**Website:** https://databasespa.net/
+
+**Sample Health Check Report:** https://databasespa.net/sample-report
