@@ -87,7 +87,7 @@ fmt_seconds() {
 }
 
 urlencode() {
-  local s="$1" out="" c i
+  local LC_ALL=C s="$1" out="" c i
   for (( i = 0; i < ${#s}; i++ )); do
     c="${s:i:1}"
     case "$c" in
@@ -251,9 +251,9 @@ build_uri() {
     cred="${cred}@"
   fi
   local opts=()
-  [ -n "$CONN_AUTHDB" ]   && opts+=("authSource=$CONN_AUTHDB")
-  [ -n "$CONN_AUTHMECH" ] && opts+=("authMechanism=$CONN_AUTHMECH")
-  [ -n "$CONN_REPLSET" ]  && opts+=("replicaSet=$CONN_REPLSET")
+  [ -n "$CONN_AUTHDB" ]   && opts+=("authSource=$(urlencode "$CONN_AUTHDB")")
+  [ -n "$CONN_AUTHMECH" ] && opts+=("authMechanism=$(urlencode "$CONN_AUTHMECH")")
+  [ -n "$CONN_REPLSET" ]  && opts+=("replicaSet=$(urlencode "$CONN_REPLSET")")
   [ "$CONN_TLS" = "1" ]   && opts+=("tls=true")
   [ -n "$CONN_TLS_CA" ]   && opts+=("tlsCAFile=$(urlencode "$CONN_TLS_CA")")
   [ "$CONN_TLS_ALLOW_INVALID" = "1" ] && opts+=("tlsAllowInvalidCertificates=true" "tlsAllowInvalidHostnames=true")
@@ -313,24 +313,28 @@ let fcv = "";
 const f = TRY(() => admin.runCommand({ getParameter: 1, featureCompatibilityVersion: 1 }), {});
 if (f && f.featureCompatibilityVersion) fcv = f.featureCompatibilityVersion.version || "";
 const isAtlas = /mongodb\.net/i.test(__uri) || /^mongodb\+srv/i.test(__uri);
-print("VERSION=" + (ss.version || "?"));
-print("HOST=" + (ss.host || "?"));
+// Keep server strings within their own records and safe for the manifest.
+function probeText(value, fallback) {
+  return typeof value === "string" && value && !/[\x00-\x1f\x7f-\x9f"\\]/.test(value) ? value : fallback;
+}
+print("VERSION=" + probeText(ss.version, "?"));
+print("HOST=" + probeText(ss.host, "?"));
 print("TOPOLOGY=" + topo);
-print("STORAGE=" + ((ss.storageEngine && ss.storageEngine.name) || "?"));
-print("AUTH=" + auth);
-print("FCV=" + fcv);
+print("STORAGE=" + probeText(ss.storageEngine && ss.storageEngine.name, "?"));
+print("AUTH=" + probeText(auth, "unknown"));
+print("FCV=" + probeText(fcv, ""));
 print("ATLAS=" + (isAtlas ? "true" : "false"));
 JS
 )"
   [ -z "$out" ] && return 1
-  echo "$out" | grep -q '^VERSION=' || return 1
-  SERVER_VERSION="$(echo "$out" | sed -n 's/^VERSION=//p')"
-  HOSTNAME_S="$(echo "$out" | sed -n 's/^HOST=//p')"
-  TOPOLOGY="$(echo "$out" | sed -n 's/^TOPOLOGY=//p')"
-  STORAGE_ENGINE="$(echo "$out" | sed -n 's/^STORAGE=//p')"
-  AUTH_ENABLED="$(echo "$out" | sed -n 's/^AUTH=//p')"
-  FCV="$(echo "$out" | sed -n 's/^FCV=//p')"
-  IS_ATLAS="$(echo "$out" | sed -n 's/^ATLAS=//p')"
+  printf '%s\n' "$out" | grep -q '^VERSION=' || return 1
+  SERVER_VERSION="$(printf '%s\n' "$out" | sed -n 's/^VERSION=//p')"
+  HOSTNAME_S="$(printf '%s\n' "$out" | sed -n 's/^HOST=//p')"
+  TOPOLOGY="$(printf '%s\n' "$out" | sed -n 's/^TOPOLOGY=//p')"
+  STORAGE_ENGINE="$(printf '%s\n' "$out" | sed -n 's/^STORAGE=//p')"
+  AUTH_ENABLED="$(printf '%s\n' "$out" | sed -n 's/^AUTH=//p')"
+  FCV="$(printf '%s\n' "$out" | sed -n 's/^FCV=//p')"
+  IS_ATLAS="$(printf '%s\n' "$out" | sed -n 's/^ATLAS=//p')"
   SERVER_MAJOR="${SERVER_VERSION%%.*}"
   case "$HOSTNAME_S" in
     *:*|""|"?") ;;
@@ -604,16 +608,32 @@ uri_host() {
   echo "${hp%%:*}"
 }
 
+# A member address may supply only a hostname or IP and an optional port.
+valid_member_address() {
+  local LC_ALL=C
+  [[ "$1" =~ ^([a-zA-Z0-9._-]+|\[[0-9a-fA-F:.]+\])(:[0-9]{1,5})?$ ]]
+}
+
 discover_members() {
   local out x
   out="$(mdb_run_js <<'JS'
 const rs = TRY(() => admin.runCommand({ replSetGetStatus: 1 }), null);
-if (rs && rs.members) rs.members.forEach(m => print(m.name + "\t" + (m.stateStr || "")));
+if (rs && Array.isArray(rs.members)) rs.members.forEach(m => {
+  if (!m || typeof m.name !== "string" || /[\x00-\x20\x7f-\x9f]/.test(m.name)) return;
+  const state = typeof m.stateStr === "string" ? m.stateStr.replace(/[\x00-\x1f\x7f-\x9f]/g, "") : "";
+  print(m.name + "\t" + state);
+});
 JS
 )"
   [ -n "$out" ] || return 0
-  printf '%s\n' "$out"
+  local hp st valid=""
+  while IFS=$'\t' read -r hp st; do
+    valid_member_address "$hp" || continue
+    valid="${valid:+$valid$'\n'}$hp"$'\t'"$st"
+  done <<< "$out"
+  [ -n "$valid" ] && printf '%s\n' "$valid"
   for x in $(state_get extra_members); do
+    valid_member_address "$x" || continue
     printf '%s\n' "$out" | cut -f1 | grep -qxF "$x" && continue
     printf '%s\tadded\n' "$x"
   done
@@ -1127,15 +1147,33 @@ run_oneshot() {
   fi
 }
 
-_state_file() { echo "${OUTPUT_ROOT:-$PWD}/.collector_state"; }
+# Legacy state can contain injected records. Never use it as input.
+_state_file() { printf '%s\n' "${OUTPUT_ROOT:-$PWD}/.collector_state.v2"; }
 state_set() {
-  local sf kv; sf="$(_state_file)"; touch "$sf" 2>/dev/null || return 0
+  local sf tmp kv key keys=""
   for kv in "$@"; do
-    grep -v "^${kv%%=*}=" "$sf" > "${sf}.tmp" 2>/dev/null || true
-    printf '%s\n' "$kv" >> "${sf}.tmp"; mv "${sf}.tmp" "$sf"
+    key="${kv%%=*}"
+    if [[ "$kv" != *=* || ! "$key" =~ ^[a-z][a-z0-9_-]*$ || "$kv" == *[$'\r\n']* ]]; then
+      echo "mongodb_collector: refusing an invalid session state record" >&2
+      return 1
+    fi
+    keys="${keys:+$keys|}$key"
   done
+  [ -n "$keys" ] || return 0
+  sf="$(_state_file)"
+  tmp="$(mktemp "${sf}.XXXXXX")" || return 1
+  if { [ ! -f "$sf" ] || awk -v keys="^($keys)=" '$0 !~ keys' "$sf"; } > "$tmp" &&
+     printf '%s\n' "$@" >> "$tmp" && mv -f "$tmp" "$sf"; then
+    return 0
+  fi
+  rm -f "$tmp"
+  return 1
 }
-state_get() { local sf; sf="$(_state_file)"; [ -f "$sf" ] && sed -n "s/^$1=//p" "$sf" | tail -1; }
+state_get() {
+  local sf; sf="$(_state_file)"
+  [[ "$1" =~ ^[a-z][a-z0-9_-]*$ ]] || return 1
+  [ -f "$sf" ] && sed -n "s/^$1=//p" "$sf" | tail -1
+}
 
 _uptime_of() {
   grep -oE '"uptime":[0-9]+' "$1" 2>/dev/null | head -1 | grep -oE '[0-9]+'
@@ -1173,8 +1211,8 @@ run_pair() {
   fi
 
   local root="${OUTPUT_ROOT:-$PWD}"; mkdir -p "$root"
-  local epid; epid="$(state_get one_time_pair_pid)"
-  if pid_alive "$epid"; then
+  local epid; epid="$(pair_running)"
+  if [ -n "$epid" ]; then
     echo "${C_YELLOW}  a pair collection is already running (pid $epid).${C_RESET}" >&2
     echo "  Finalize now: ${SELF} --attach=$epid --output-dir=$root" >&2
     return 1
@@ -1246,7 +1284,10 @@ _pair_finish() {
   [ -f "$d/meta" ] && host="$(head -1 "$d/meta")"
   [ -f "$d/target" ] && target="$(head -1 "$d/target")"
   MDB_URI="$seed"
-  if [ -n "$target" ]; then MDB_URI="$(member_uri "$seed" "$target")"; max=1; fi
+  if [ -n "$target" ]; then
+    valid_member_address "$target" || { echo "pair finalizer: invalid member address" >&2; return 1; }
+    MDB_URI="$(member_uri "$seed" "$target")"; max=1
+  fi
   while ! run_capability_probe >/dev/null 2>&1; do
     tries=$((tries + 1)); [ "$tries" -ge "$max" ] && break; sleep 3
   done
@@ -1315,7 +1356,7 @@ pair_finalizer_main() {
 pair_incomplete() {
   [ "$(state_get one_time_mode)" = "pair" ] || return 1
   [ -n "$(state_get one_time_completed_at)" ] && return 1
-  pid_alive "$(state_get one_time_pair_pid)" && return 1
+  [ -n "$(pair_running)" ] && return 1
   local wd d; wd="$(state_get one_time_pair_workdir)"
   [ -n "$wd" ] || return 1
   [ -d "$wd/snap1" ] && return 0
@@ -1498,8 +1539,8 @@ run_timeseries() {
   fi
 
   local root="${OUTPUT_ROOT:-$PWD}"; mkdir -p "$root"
-  local epid; epid="$(state_get ts_pid)"
-  if pid_alive "$epid"; then
+  local epid; epid="$(ts_running)"
+  if [ -n "$epid" ]; then
     echo "${C_YELLOW}  a time-series collection is already running (pid $epid).${C_RESET}" >&2
     echo "  Stop and finalize it: ${SELF} --attach=$epid --output-dir=$root" >&2
     return 1
@@ -1903,14 +1944,39 @@ packaged_note() {
   case "$items" in *" $1 "*) [ -n "$pk" ] && printf ' · packaged in %s' "$(basename "$pk")" ;; esac
   return 0
 }
+valid_pid() { [[ "${1:-}" =~ ^[1-9][0-9]{0,9}$ ]] && [ "$1" -le 2147483647 ]; }
 proc_gone() {
+  valid_pid "$1" || return 0
   kill -0 "$1" 2>/dev/null || return 0
   case "$(ps -o stat= -p "$1" 2>/dev/null)" in Z*) return 0 ;; esac
   return 1
 }
-pid_alive() { [ -n "${1:-}" ] && ! proc_gone "$1"; }
-ts_running() { local p; p="$(state_get ts_pid)"; if pid_alive "$p"; then echo "$p"; fi; return 0; }
-pair_running() { local p; p="$(state_get one_time_pair_pid)"; if pid_alive "$p"; then echo "$p"; fi; return 0; }
+worker_running() {
+  local pid="$1" mode="$2" uri_file="$3" root="${OUTPUT_ROOT:-$PWD}" cmd uid
+  valid_pid "$pid" || return 1
+  read -r uid < <(ps -o uid= -p "$pid" 2>/dev/null) || return 1
+  [ "$uid" = "$EUID" ] || return 1
+  if [ -r "/proc/$pid/cmdline" ]; then
+    local -a args=()
+    local arg worker_root
+    while IFS= read -r -d '' arg; do args+=("$arg"); done < "/proc/$pid/cmdline"
+    [ "${args[0]:-}" = bash ] && [ "${args[1]:-}" -ef "$SELF" ] &&
+      [ "${args[2]:-}" = "--mode=$mode" ] &&
+      [[ "${args[4]:-}" == --output-dir=* ]] || return 1
+    worker_root="${args[4]#--output-dir=}"
+    [ "${args[3]:-}" = "--uri-file=$worker_root/$uri_file" ] || return 1
+    [[ "$worker_root" == /* ]] || worker_root="/proc/$pid/cwd/$worker_root"
+    [ "$worker_root" -ef "$root" ] || return 1
+  else
+    cmd="$(ps -ww -o command= -p "$pid" 2>/dev/null)" || return 1
+    local expected="bash $SELF --mode=$mode --uri-file=$root/$uri_file --output-dir=$root"
+    case "$cmd" in "$expected"|"$expected "*) ;; *) return 1 ;; esac
+  fi
+  if ! proc_gone "$pid"; then printf '%s\n' "$pid"; fi
+}
+ts_running() { worker_running "$(state_get ts_pid)" timeseries-runner .timeseries.uri || true; }
+pair_running() { worker_running "$(state_get one_time_pair_pid)" pair-finalizer .pair/.uri || true; }
+
 now_short() { date -u '+%H:%M %d.%m UTC'; }
 epoch_short() { date -u -d "@$1" '+%H:%M %d.%m UTC' 2>/dev/null || date -u -r "$1" '+%H:%M %d.%m UTC'; }
 bundle_tag() {
@@ -2395,6 +2461,7 @@ abort_pair() {
 
 take_pair_now() {
   local pid i b bs; pid="$(pair_running)"
+  [ -n "$pid" ] || return 1
   echo "${C_DIM}  taking snapshot 2 now (pid $pid, $(state_get one_time_pair_scope))...${C_RESET}" >&2
   kill -TERM "$pid" 2>/dev/null
   for i in $(seq 1 300); do proc_gone "$pid" && break; sleep 1; done
@@ -2516,6 +2583,7 @@ this_machine() {
 host_runs_mongod() { pgrep -x mongod >/dev/null 2>&1; }
 
 member_reachable() {
+  valid_member_address "$1" || return 1
   local uri out
   uri="$(member_uri "$MDB_URI" "$1" | sed -e 's/&\{0,1\}serverSelectionTimeoutMS=[0-9]*//g')&serverSelectionTimeoutMS=5000"
   out="$(MDB_URI="$uri" mdb_run_js <<'JS' 2>/dev/null
@@ -2663,13 +2731,17 @@ menu_quit() {
 }
 
 folder_check() {
-  local sf="$OUTPUT_ROOT/.collector_state" p items
+  local p items
   FOLDER_BUSY=""; BUSY_PID=""
-  [ -f "$sf" ] || return 1
-  p="$(sed -n 's/^ts_pid=//p' "$sf" | tail -1)"
-  if pid_alive "$p"; then FOLDER_BUSY="a time-series is running (pid $p)"; BUSY_PID="$p"; return 0; fi
-  p="$(sed -n 's/^one_time_pair_pid=//p' "$sf" | tail -1)"
-  if pid_alive "$p"; then FOLDER_BUSY="a one-time pair is waiting for snapshot 2 (pid $p)"; BUSY_PID="$p"; return 0; fi
+  if [ -e "$OUTPUT_ROOT/.collector_state" ]; then
+    FOLDER_BUSY="it contains legacy session state; use a new output folder"
+    return 0
+  fi
+  [ -f "$(_state_file)" ] || return 1
+  p="$(ts_running)"
+  if [ -n "$p" ]; then FOLDER_BUSY="a time-series is running (pid $p)"; BUSY_PID="$p"; return 0; fi
+  p="$(pair_running)"
+  if [ -n "$p" ]; then FOLDER_BUSY="a one-time pair is waiting for snapshot 2 (pid $p)"; BUSY_PID="$p"; return 0; fi
   if [ -z "${MODE:-}" ] && pair_incomplete; then return 1; fi
   items="$(session_items | tr '\n' ' ')"
   if [ -n "$items" ]; then FOLDER_BUSY="results are waiting for [8]: ${items% }"; return 0; fi
@@ -2698,13 +2770,18 @@ self_cmd() {
 }
 output_dir_of_pid() {
   local cmd dir
+  valid_pid "$1" || return 1
   cmd="$(ps -o command= -p "$1" 2>/dev/null)" || return 1
   dir="$(printf '%s\n' "$cmd" | sed -n 's/.*--output-dir=\([^ ]*\).*/\1/p' | head -1)"
   [ -n "$dir" ] && printf '%s\n' "$dir"
 }
 attach_menu() {
   local root; root="${OUTPUT_ROOT:-$PWD}"
-  if [ ! -f "$root/.collector_state" ]; then
+  if [ -e "$root/.collector_state" ]; then
+    echo "mongodb_collector: legacy session state cannot be safely attached; start a new session in a new output folder" >&2
+    return 1
+  fi
+  if [ ! -f "$(_state_file)" ]; then
     echo "mongodb_collector: no session in $root (pass --output-dir=<the output folder>)" >&2; return 1
   fi
   HOSTNAME_S="$(state_get srv_host)"; SERVER_VERSION="$(state_get srv_version)"
