@@ -1475,9 +1475,14 @@ _pair_finish() {
   local extra
   extra="$(printf 'snap1_at=%s\nsnap2_at=%s\nduration_sec=%s\nrestart_between_snaps=%s' \
            "$snap1_at" "$snap2_at" "$elapsed" "$restart")"
-  write_manifest "$d/manifest.json" "pair" "$artifacts" "$warnings" "$extra" || return 1
-  rm -f "$d/meta" "$d/target" "$d/.uri"
-  local path; path="$(make_bundle "mongodb_collector_pair_$(sanitize_tag "${host:-$HOSTNAME_S}")_${ts}.tar.gz" "$d")" || return 1
+  write_manifest "$d/manifest.json" "pair" "$artifacts" "$warnings" "$extra" || return 2
+  local hold="$d.hold" x path; rm -rf "$hold"; mkdir -p "$hold" || return 2
+  for x in meta target .uri; do [ -e "$d/$x" ] && mv "$d/$x" "$hold/"; done
+  if ! path="$(make_bundle "mongodb_collector_pair_$(sanitize_tag "${host:-$HOSTNAME_S}")_${ts}.tar.gz" "$d")"; then
+    for x in meta target .uri; do [ -e "$hold/$x" ] && mv "$hold/$x" "$d/"; done
+    rm -rf "$hold"; return 2
+  fi
+  rm -rf "$hold"
   echo "${C_GREEN}pair bundle:${C_RESET} $path" >&2
   echo "$path"
 }
@@ -1502,11 +1507,21 @@ pair_finalizer_main() {
   local -a dirs=()
   if [ -d "$wd/snap1" ]; then dirs=("$wd")
   else for d in "$wd"/m*; do [ -d "$d/snap1" ] && dirs+=("$d"); done; fi
+  local rc kept=0
   for d in "${dirs[@]}"; do
-    path="$(_pair_finish "$d" "$seed" "$elapsed" "$snap1_at" "$ts" "$scope")" && paths="${paths:+$paths;}$path"
+    path="$(_pair_finish "$d" "$seed" "$elapsed" "$snap1_at" "$ts" "$scope")"; rc=$?
+    if [ "$rc" -eq 0 ]; then paths="${paths:+$paths;}$path"; fi
+    if [ "$rc" -eq 2 ]; then kept=$((kept + 1))
+    elif [ "$d" != "$wd" ]; then rm -rf "$d"; fi
   done
   MDB_URI="$seed"
   [ -n "$paths" ] && auto_pack_session "${paths##*;}"
+  if [ "$kept" -gt 0 ]; then
+    state_set "one_time_pair_pid=" "one_time_pair_bundles=$paths" ${paths:+"last_bundle=${paths##*;}"}
+    echo "pair finalizer: $kept bundle(s) not written; their snapshots are kept — open the menu to finalize again" >&2
+    [ -n "$paths" ] && printf '%s\n' "$paths" | tr ';' '\n'
+    return 1
+  fi
   rm -rf "$wd"
   state_set "one_time_second_snap_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
             "one_time_completed_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)" "one_time_pair_pid=" \
@@ -2562,15 +2577,17 @@ bundle_one_time() {
   local meta; meta="$(session_dir)/oneshot/meta"
   local s_host="$HOSTNAME_S" s_ver="$SERVER_VERSION" s_topo="$TOPOLOGY" s_store="$STORAGE_ENGINE" s_fcv="$FCV"
   [ -s "$meta" ] && { read -r HOSTNAME_S; read -r SERVER_VERSION; read -r TOPOLOGY; read -r STORAGE_ENGINE; read -r FCV; } < "$meta"
-  bundle_session "$(session_dir)" one-time
+  local rc=0
+  bundle_session "$(session_dir)" one-time || rc=1
   HOSTNAME_S="$s_host"; SERVER_VERSION="$s_ver"; TOPOLOGY="$s_topo"; STORAGE_ENGINE="$s_store"; FCV="$s_fcv"
-  bundle_oneshot_members
+  bundle_oneshot_members || rc=1
+  return "$rc"
 }
 
 bundle_oneshot_members() {
   local src; src="$(session_dir)/oneshot/members"
   [ -d "$src" ] || return 0
-  local ts m w path; ts="$(timestamp)"
+  local ts m w path failed=0; ts="$(timestamp)"
   local s_host="$HOSTNAME_S" s_ver="$SERVER_VERSION" s_topo="$TOPOLOGY" s_store="$STORAGE_ENGINE" s_fcv="$FCV"
   for m in "$src"/m*; do
     [ -s "$m/server_status.json" ] && [ -s "$m/meta" ] || continue
@@ -2579,10 +2596,12 @@ bundle_oneshot_members() {
     cp "$m"/*.json "$w/"
     write_manifest "$w/manifest.json" "oneshot" "$(artifacts_csv "$w")" \
       "all_members:OS/host metrics not collected — run the collector on each host for those" || {
-      echo "${C_YELLOW}  ! bundle not written for $HOSTNAME_S${C_RESET}" >&2; continue; }
-    path="$(make_bundle "mongodb_collector_oneshot_$(sanitize_tag "$HOSTNAME_S")_${ts}.tar.gz" "$w")" && echo "$path"
+      echo "${C_YELLOW}  ! bundle not written for $HOSTNAME_S${C_RESET}" >&2; failed=1; continue; }
+    if path="$(make_bundle "mongodb_collector_oneshot_$(sanitize_tag "$HOSTNAME_S")_${ts}.tar.gz" "$w")"; then echo "$path"
+    else failed=1; fi
   done
   HOSTNAME_S="$s_host"; SERVER_VERSION="$s_ver"; TOPOLOGY="$s_topo"; STORAGE_ENGINE="$s_store"; FCV="$s_fcv"
+  return "$failed"
 }
 
 ts_work_root() { local d="${OUTPUT_ROOT:-$PWD}/.timeseries_work"; mkdir -p "$d"; echo "$d"; }
@@ -2718,7 +2737,7 @@ menu_finalize() {
     fi
     return 0
   fi
-  local more="" audits x
+  local more="" audits x ot_failed=0
   local -a item_list=() audit_list=()
   read -r -a item_list <<< "$items"
   for x in "${item_list[@]}"; do [ "$x" = one-time ] || audit_list+=("$x"); done
@@ -2726,15 +2745,16 @@ menu_finalize() {
   if [ -n "$bundle" ]; then
     [ -n "$audits" ] && { repack_bundle "$bundle" "$(session_dir)" "${audit_list[@]}" || return 1; }
     path="$bundle"
-    case " $items " in *" one-time "*) more="$(bundle_one_time | tr '\n' ';')" ;; esac
+    case " $items " in *" one-time "*) more="$(bundle_one_time)" || ot_failed=1 ;; esac
   else
     path="$(bundle_session "$(session_dir)" "${item_list[@]}")" || return 1
-    case " $items " in *" one-time "*) more="$(bundle_oneshot_members | tr '\n' ';')" ;; esac
+    case " $items " in *" one-time "*) more="$(bundle_oneshot_members)" || ot_failed=1 ;; esac
   fi
-  more="${more%;}"
+  more="$(printf '%s' "$more" | tr '\n' ';')"; more="${more%;}"
   state_set "last_packaged=$path" "last_packaged_items=${items:-time-series}" "last_packaged_at=$(now_short)"
   [ -n "$items" ] && rm -f "$(session_dir)/security.json" "$(session_dir)/schema.json"
-  rm -rf "$(session_dir)/oneshot"
+  if [ "$ot_failed" -eq 0 ]; then rm -rf "$(session_dir)/oneshot"
+  else echo "${C_YELLOW}  ! a one-time bundle was not written; the one-time collection is kept for [8]${C_RESET}" >&2; fi
   local tsb; tsb="$(state_get ts_bundles)"
   if [ -n "$bundle" ] && [ "$(printf '%s' "$tsb" | tr -cd ';' | wc -c | tr -d ' ')" -gt 0 ]; then
     print_ship_list "${C_GREEN}Ready to share${C_RESET} (one bundle per member from this run):" "$root" "$tsb${more:+;$more}"
