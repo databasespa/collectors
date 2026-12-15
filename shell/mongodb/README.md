@@ -159,7 +159,9 @@ as an error and the rest is collected.
 | `--attach=PID` | Open the menu for a running time-series or a waiting pair |
 | `--output-dir=PATH` | Where bundles are written (default: current directory) |
 | `--ignore-users=CSV` | Users left out of the security audit |
-| `--redact` | Replace every host name with `host-<sha256 prefix>` in all bundle files and names |
+| `--redact` | Replace every host name with `host-<salted sha256 prefix>` in all bundle files and names (not user, database or collection names, nor paths) |
+| `--js-timeout=TIME` | Stop any one collection step after TIME (default `30m`) |
+| `--schema-max-collections=N` | Schema audit: at most N collections per pass (default 2000) |
 | `--skip-missing-tools` | Continue without the optional OS tools in non-interactive runs |
 | `--collect-host-facts` | Collect host facts even when the target is not `localhost` (Linux) |
 
@@ -174,4 +176,5 @@ wizard. Environment: `MDB_PWD`, `MONGOSH` (path to `mongosh`), `NO_COLOR`.
   the process list, so prefer `--uri-file` or `--user` with `MDB_PWD` or the
   prompt.
 - Audits never run on their own.
-- `--redact` removes host names before you share a bundle.
+- `--redact` removes host names before you share a bundle. User, database
+  and collection names and file paths stay as they are.

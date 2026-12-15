@@ -1,4 +1,8 @@
 #!/usr/bin/env bash
+if [ "${BASH_VERSINFO:-0}" -lt 4 ] 2>/dev/null; then
+  echo "mongodb_collector: needs bash 4 or later (this shell: ${BASH_VERSION:-not bash}). On macOS: brew install bash, then run it with that bash." >&2
+  return 1 2>/dev/null || exit 1
+fi
 set -uo pipefail
 
 COLLECTOR_VERSION="1.0.0"
@@ -38,6 +42,10 @@ ALL_MEMBERS=0
 ALL_MEMBERS_SET=0
 ATTACH_PID=""
 REDACT=0
+HELP_SHOWN=0
+JS_TIMEOUT=1800
+SCHEMA_MAX_COLLECTIONS=2000
+OS_NDJSON_MAX=268435456
 TS_STOP=0
 TS_BUNDLES=""
 
@@ -162,8 +170,17 @@ ${B}OUTPUT${N}
     --output-dir=PATH       Bundle output directory (default \$PWD)
     --ignore-users=CSV      Extra users excluded from the security audit
     --redact                Replace host names (this server, replica-set members,
-                            URI seeds, bind addresses) with host-<sha256 prefix>
-                            in every bundle file and in the bundle file name
+                            URI seeds, bind addresses) with host-<hash> in every
+                            bundle file and in the bundle file name. The hash is
+                            salted per output folder (salt kept in .collector_state,
+                            never bundled). Not replaced: user and role names,
+                            database and collection names, file paths, and other
+                            text that is not a host name of the deployment.
+    --js-timeout=TIME       Stop any one collection step that runs longer than
+                            TIME (default 30m; e.g. 1800, 45m, 2h)
+    --schema-max-collections=N
+                            Schema audit: look at no more than N collections per
+                            pass (default 2000); the rest are counted as skipped
     --skip-missing-tools    Proceed non-interactively even if optional OS-metric
                             tools (iostat/vmstat/free) are missing
     --collect-host-facts    Force on-host facts (ulimits/df/os-release/NUMA) in
@@ -211,8 +228,14 @@ parse_args() {
       --this-server-only)   ALL_MEMBERS=0; ALL_MEMBERS_SET=1 ;;
       --attach=*)          ATTACH_PID="${1#--attach=}" ;;
       --redact)            REDACT=1 ;;
-      -h|--help)           print_help; exit 0 ;;
-      *) echo "mongodb_collector: unknown argument: $1" >&2; exit 1 ;;
+      --js-timeout=*)      JS_TIMEOUT="$(to_seconds "${1#--js-timeout=}")"
+                           case "$JS_TIMEOUT" in ''|0|__invalid__)
+                             echo "mongodb_collector: --js-timeout needs a time such as 1800, 30m or 1h" >&2; return 1 ;; esac ;;
+      --schema-max-collections=*) SCHEMA_MAX_COLLECTIONS="${1#--schema-max-collections=}"
+                           [[ "$SCHEMA_MAX_COLLECTIONS" =~ ^[1-9][0-9]*$ ]] || {
+                             echo "mongodb_collector: --schema-max-collections needs a whole number above 0" >&2; return 1; } ;;
+      -h|--help)           print_help; HELP_SHOWN=1; return 0 ;;
+      *) echo "mongodb_collector: unknown argument: $1" >&2; return 1 ;;
     esac
     shift
   done
@@ -220,7 +243,7 @@ parse_args() {
 
 setup_tmp() {
   MDB_TMP="$(mktemp -d -t mongodb_collector.XXXXXX)" || {
-    echo "mongodb_collector: cannot create temp dir" >&2; exit 1; }
+    echo "mongodb_collector: cannot create temp dir" >&2; return 1; }
   chmod 700 "$MDB_TMP"
   set_default_traps
 }
@@ -243,7 +266,17 @@ build_uri() {
     [ -f "$CONN_URI_FILE" ] || { echo "mongodb_collector: uri-file not found: $CONN_URI_FILE" >&2; return 1; }
     MDB_URI="$(tr -d '\r\n' < "$CONN_URI_FILE")"; return 0
   fi
-  local host="${CONN_HOST:-127.0.0.1}" port="${CONN_PORT:-27017}"
+  parse_uri "${CONN_HOST:-127.0.0.1}"
+  local host hport port="$CONN_PORT"
+  host="$(hp_host "${URI_HOSTS[0]:-127.0.0.1}")"; hport="$(hp_port "${URI_HOSTS[0]:-}")"
+  if [ -n "$hport" ]; then
+    if [ -n "$port" ] && [ "$port" != "$hport" ]; then
+      echo "mongodb_collector: --host has port $hport but --port is $port; give the port once" >&2; return 1
+    fi
+    port="$hport"
+  fi
+  port="${port:-27017}"
+  case "$host" in *:*) host="[$host]" ;; esac
   local cred=""
   if [ -n "$CONN_USER" ]; then
     cred="$(urlencode "$CONN_USER")"
@@ -288,12 +321,30 @@ JS
 
 mdb_run_js() {
   local body; body="$(cat)"
-  local f="$MDB_TMP/prod_$$_$RANDOM.js"
-  { mdb_prelude; printf '%s\n' "$body"; } > "$f"
-  MDB_URI="$MDB_URI" "$MONGOSH" --nodb --quiet --file "$f" 2>>"$MDB_TMP/mongosh.err"
+  local err="$MDB_TMP/mongosh.err" f
+  _trim_err "$err"
+  f="$(mktemp "$MDB_TMP/prod.XXXXXX")" || return 1
+  { printf 'setTimeout(() => { try { require("fs").writeSync(2, "mongodb_collector: step timed out after %ss\\n"); } catch (e) {} process.exit(124); }, %s).unref();\n' \
+      "$JS_TIMEOUT" "$(( JS_TIMEOUT * 1000 ))"
+    printf '%s\n' 'function PROGRESS(m) { try { require("fs").writeSync(3, m); } catch (e) {} }'
+    mdb_prelude; printf '%s\n' "$body"; } > "$f"
+  MDB_URI="$MDB_URI" "$MONGOSH" --nodb --quiet --file "$f" 3>&2 2>>"$err"
   local rc=$?
   rm -f "$f"
+  if [ "$rc" -eq 124 ]; then
+    printf '{"error": "timed out after %ss (--js-timeout)"}\n' "$JS_TIMEOUT"
+    echo "${C_YELLOW}mongodb_collector: a collection step timed out after ${JS_TIMEOUT}s (--js-timeout)${C_RESET}" >&2
+  fi
   return $rc
+}
+
+_trim_err() {
+  local f="$1" sz
+  [ -f "$f" ] || return 0
+  sz="$(wc -c < "$f" 2>/dev/null | tr -d ' ')"
+  [ "${sz:-0}" -gt 1048576 ] || return 0
+  tail -c 262144 "$f" > "$f.cut" 2>/dev/null && cat "$f.cut" > "$f"
+  rm -f "$f.cut"
 }
 
 run_capability_probe() {
@@ -389,7 +440,7 @@ check_prerequisites() {
     for p in "${OS_TOOLS_PRESENT[@]}"; do printf '  %soptional%s   %-8s %s✓ present%s\n' "$C_DIM" "$C_RESET" "$p" "$C_GREEN" "$C_RESET"; done
     for p in "${OS_TOOLS_MISSING[@]}"; do
       local h="hint_${p}"
-      printf '  %soptional%s   %-8s %s✗ missing%s — %s\n' "$C_DIM" "$C_RESET" "$p" "$C_YELLOW" "$C_RESET" "${!h}"
+      printf '  %soptional%s   %-8s %s✗ missing%s — %s\n' "$C_DIM" "$C_RESET" "$p" "$C_YELLOW" "$C_RESET" "${!h:-(no install hint)}"
     done
   } >&2
 
@@ -504,16 +555,44 @@ OUT(out);
 JS
 }
 
+parse_uri() {
+  local rest="${1:-}" auth hostpart h
+  local -a hs
+  URI_SCHEME="mongodb"; URI_CRED=""; URI_HOSTS=(); URI_PATH=""; URI_QUERY=""
+  case "$rest" in
+    mongodb+srv://*) URI_SCHEME="mongodb+srv"; rest="${rest#mongodb+srv://}" ;;
+    mongodb://*)     rest="${rest#mongodb://}" ;;
+  esac
+  auth="${rest%%[/?]*}"; rest="${rest:${#auth}}"
+  case "$auth" in *@*) URI_CRED="${auth%@*}"; hostpart="${auth##*@}" ;; *) hostpart="$auth" ;; esac
+  case "$rest" in \?*) URI_QUERY="${rest#\?}" ;; /*) URI_PATH="${rest%%\?*}"; case "$rest" in *\?*) URI_QUERY="${rest#*\?}" ;; esac ;; esac
+  IFS=',' read -r -a hs <<< "$hostpart"
+  for h in "${hs[@]}"; do
+    [ -n "$h" ] || continue
+    case "$h" in \[*) ;; *:*:*) h="[$h]" ;; esac
+    URI_HOSTS+=("$h")
+  done
+}
+hp_host() {
+  case "$1" in \[*\]*) local h="${1#\[}"; echo "${h%%\]*}" ;; *:*:*) echo "$1" ;; *) echo "${1%%:*}" ;; esac
+}
+hp_port() {
+  local p=""
+  case "$1" in \[*\]:*) p="${1##*\]:}" ;; \[*|*:*:*) p="" ;; *:*) p="${1##*:}" ;; esac
+  case "$p" in *[!0-9]*) p="" ;; esac
+  echo "$p"
+}
+
 connected_port() {
   if [ -n "$CONN_PORT" ]; then echo "$CONN_PORT"; return; fi
-  local hp="${MDB_URI#*://}"; hp="${hp#*@}"; hp="${hp%%/*}"; hp="${hp%%\?*}"; hp="${hp%%,*}"
-  local p="${hp##*:}"
-  case "$p" in ''|*[!0-9]*) echo 27017 ;; *) echo "$p" ;; esac
+  parse_uri "$MDB_URI"
+  local p; p="$(hp_port "${URI_HOSTS[0]:-}")"
+  echo "${p:-27017}"
 }
 
 is_local_target() {
-  local hp="${MDB_URI#*://}"; hp="${hp#*@}"; hp="${hp%%/*}"; hp="${hp%%\?*}"; hp="${hp%%,*}"
-  local host="${hp%%:*}"
+  parse_uri "$MDB_URI"
+  local host; host="$(hp_host "${URI_HOSTS[0]:-}")"
   case "$host" in
     localhost|127.0.0.1|::1|"$(hostname 2>/dev/null)"|"$(hostname -f 2>/dev/null)") return 0 ;;
     *) return 1 ;;
@@ -523,6 +602,7 @@ is_local_target() {
 _mongod_port_of() {
   local pid="$1" p="" i f=""; local -a args
   mapfile -t args < <(tr '\0' '\n' < "/proc/$pid/cmdline" 2>/dev/null)
+  [ ${#args[@]} -gt 0 ] || { echo ""; return 0; }
   for (( i = 0; i < ${#args[@]}; i++ )); do
     case "${args[$i]}" in --port) p="${args[$((i+1))]}" ;; --port=*) p="${args[$i]#--port=}" ;; esac
   done
@@ -536,13 +616,14 @@ _mongod_port_of() {
 }
 
 find_mongod_pid_by_port() {
-  local want="$1" pidpath pid comm
+  local want="$1" pidpath pid comm port
   for pidpath in /proc/[0-9]*; do
     pid="${pidpath#/proc/}"
     [ -r "$pidpath/comm" ] || continue
     read -r comm < "$pidpath/comm" 2>/dev/null || continue
     [ "$comm" = "mongod" ] || continue
-    [ "$(_mongod_port_of "$pid")" = "$want" ] && { echo "$pid"; return 0; }
+    port="$(_mongod_port_of "$pid")"
+    [ -n "$port" ] && [ "$port" = "$want" ] && { echo "$pid"; return 0; }
   done
   return 1
 }
@@ -557,7 +638,14 @@ _mongod_opt() {
     for (( i = 0; i < ${#args[@]}; i++ )); do
       case "${args[$i]}" in -f|--config) f="${args[$((i+1))]}" ;; --config=*) f="${args[$i]#--config=}" ;; esac
     done
-    [ -n "$f" ] && [ -r "$f" ] && v="$(sed -n "s/^[[:space:]]*${key}[[:space:]]*:[[:space:]]*//p" "$f" | head -1 | sed 's/[[:space:]]*$//; s/^"\(.*\)"$/\1/')"
+    [ -n "$f" ] && [ -r "$f" ] && v="$(K="$key" awk '
+      { l = $0; sub(/^[[:space:]]+/, "", l); k = ENVIRON["K"]
+        if (substr(l, 1, length(k)) != k) next
+        r = substr(l, length(k) + 1)
+        if (r !~ /^[[:space:]]*:/) next
+        sub(/^[[:space:]]*:[[:space:]]*/, "", r); sub(/[[:space:]]+$/, "", r)
+        if (r ~ /^".*"$/) r = substr(r, 2, length(r) - 2)
+        print r; exit }' "$f")"
   fi
   printf '%s' "$v"
 }
@@ -570,6 +658,7 @@ list_mongod_processes() {
     read -r comm < "$pidpath/comm" 2>/dev/null || continue
     case "$comm" in mongod|mongos) ;; *) continue ;; esac
     port="$(_mongod_port_of "$pid")"
+    [ -n "$port" ] || continue
     db="$(_mongod_opt "$pid" --dbpath dbPath)"
     rs="$(_mongod_opt "$pid" --replSet replSetName)"
     role=""
@@ -603,8 +692,8 @@ hf_note() {
   HF_NOTED="$key"; echo "${C_YELLOW}  $1${C_RESET}" >&2
 }
 uri_host() {
-  local hp="${MDB_URI#*://}"; hp="${hp#*@}"; hp="${hp%%/*}"; hp="${hp%%\?*}"; hp="${hp%%,*}"
-  echo "${hp%%:*}"
+  parse_uri "$MDB_URI"
+  hp_host "${URI_HOSTS[0]:-}"
 }
 
 valid_member_address() {
@@ -629,7 +718,9 @@ JS
     valid="${valid:+$valid$'\n'}$hp"$'\t'"$st"
   done <<< "$out"
   [ -n "$valid" ] && printf '%s\n' "$valid"
-  for x in $(state_get extra_members); do
+  local -a extras=()
+  read -r -a extras <<< "$(state_get extra_members)"
+  for x in "${extras[@]}"; do
     valid_member_address "$x" || continue
     printf '%s\n' "$out" | cut -f1 | grep -qxF "$x" && continue
     printf '%s\tadded\n' "$x"
@@ -637,30 +728,37 @@ JS
 }
 
 member_uri() {
-  local seed="$1" hp="$2" scheme="mongodb" rest cred="" afterhosts="" path="/" query="" newq="" kv
-  case "$seed" in mongodb+srv://*) scheme="mongodb" ;; esac
-  rest="${seed#*://}"
-  case "$rest" in *@*) cred="${rest%%@*}@"; rest="${rest#*@}" ;; esac
-  case "$rest" in */*) afterhosts="/${rest#*/}" ;; esac
-  if [ -n "$afterhosts" ]; then
-    path="${afterhosts%%\?*}"; [ -z "$path" ] && path="/"
-    case "$afterhosts" in *\?*) query="${afterhosts#*\?}" ;; esac
-  fi
-  local IFS='&'
-  for kv in $query; do
+  local seed="$1" hp="$2" cred="" path newq="" kv
+  local -a kvs=()
+  parse_uri "$seed"
+  [ -n "$URI_CRED" ] && cred="$URI_CRED@"
+  path="${URI_PATH:-/}"
+  [ -n "$URI_QUERY" ] && IFS='&' read -r -a kvs <<< "$URI_QUERY"
+  for kv in "${kvs[@]}"; do
     [ -z "$kv" ] && continue
     case "$kv" in replicaSet=*|directConnection=*) continue ;; esac
     newq="${newq:+$newq&}$kv"
   done
   case "$seed" in mongodb+srv://*) case "&$newq&" in *tls=*|*ssl=*) : ;; *) newq="${newq:+$newq&}tls=true" ;; esac ;; esac
   newq="${newq:+$newq&}directConnection=true"
-  printf '%s://%s%s%s?%s' "$scheme" "$cred" "$hp" "$path" "$newq"
+  printf 'mongodb://%s%s%s?%s' "$cred" "$hp" "$path" "$newq"
+}
+
+_os_release_fields() {
+  local f="${1:-/etc/os-release}" k v; local -a vals=()
+  for k in PRETTY_NAME ID VERSION_ID; do
+    v="$(sed -n "s/^${k}=//p" "$f" 2>/dev/null | tail -1)"
+    if [[ ${#v} -ge 2 && "$v" == \"*\" ]]; then v="${v:1:${#v}-2}"; v="$(printf '%s' "$v" | sed 's/\\\([\\"$`]\)/\1/g')"
+    elif [[ ${#v} -ge 2 && "$v" == \'*\' ]]; then v="${v:1:${#v}-2}"; fi
+    vals+=("$v")
+  done
+  printf '%s|%s|%s' "${vals[0]}" "${vals[1]}" "${vals[2]}"
 }
 
 produce_host_facts() {
   local osrel="" kernel="" cpumodel="" nproc_="" memkb="" swapkb="" swappiness="" hugepages="" numa="" dftext="" schedtext="" port="" pid="" limits=""
   local thpdir="" thp_en="" thp_df="" thp_ptes="" overcommit="" zonerec="" keepalive="" ntpsync="" daemons="" numapol=""
-  [ -r /etc/os-release ] && osrel="$( . /etc/os-release 2>/dev/null; printf '%s|%s|%s' "${PRETTY_NAME:-}" "${ID:-}" "${VERSION_ID:-}" )"
+  [ -r /etc/os-release ] && osrel="$(_os_release_fields /etc/os-release)"
   kernel="$(uname -r 2>/dev/null)"
   cpumodel="$(awk -F: '/model name/{print $2; exit}' /proc/cpuinfo 2>/dev/null | sed 's/^[[:space:]]*//')"
   [ -z "$cpumodel" ] && cpumodel="$(lscpu 2>/dev/null | awk -F: '/Model name/{print $2; exit}' | sed 's/^[[:space:]]*//')"
@@ -716,32 +814,40 @@ produce_host_facts() {
   if [ -r /proc/mdstat ]; then mdstat_ok="1"; mdstat="$(head -n 40 /proc/mdstat 2>/dev/null)"; fi
   command -v lsblk >/dev/null 2>&1 && lsblk_out="$(lsblk -P -o NAME,TYPE,SIZE,FSTYPE,MOUNTPOINT,SCHED,RA 2>/dev/null)"
 
+  local hfd out rc
+  hfd="$(mktemp -d "${MDB_TMP:-${TMPDIR:-/tmp}}/hostfacts.XXXXXX")" || {
+    printf '{"error": "host facts not collected: no temp folder"}\n'; return 1; }
+  printf '%s' "$numa" > "$hfd/NUMA"; printf '%s' "$dftext" > "$hfd/DF"; printf '%s' "$schedtext" > "$hfd/SCHED"
+  printf '%s' "$limits" > "$hfd/LIMITS"; printf '%s' "$mdlist" > "$hfd/MDLIST"; printf '%s' "$kmsg" > "$hfd/KMSG"
+  printf '%s' "$mdstat" > "$hfd/MDSTAT"; printf '%s' "$lsblk_out" > "$hfd/LSBLK"
+  out="$(MDB_HF_DIR="$hfd" \
   MDB_HF_OSREL="$osrel" MDB_HF_KERNEL="$kernel" MDB_HF_CPU="$cpumodel" MDB_HF_NPROC="$nproc_" \
   MDB_HF_MEMKB="$memkb" MDB_HF_SWAPKB="$swapkb" MDB_HF_SWAPPINESS="$swappiness" MDB_HF_HUGE="$hugepages" \
-  MDB_HF_NUMA="$numa" MDB_HF_DF="$dftext" MDB_HF_SCHED="$schedtext" MDB_HF_PID="$pid" MDB_HF_PORT="$port" MDB_HF_LIMITS="$limits" \
+  MDB_HF_PID="$pid" MDB_HF_PORT="$port" \
   MDB_HF_THP_EN="$thp_en" MDB_HF_THP_DF="$thp_df" MDB_HF_THP_PTES="$thp_ptes" MDB_HF_OVERCOMMIT="$overcommit" \
-  MDB_HF_MDLIST="$mdlist" MDB_HF_KMSG="$kmsg" MDB_HF_KMSG_OK="$kmsg_ok" MDB_HF_MDSTAT="$mdstat" MDB_HF_MDSTAT_OK="$mdstat_ok" \
-  MDB_HF_LSBLK="$lsblk_out" \
+  MDB_HF_KMSG_OK="$kmsg_ok" MDB_HF_MDSTAT_OK="$mdstat_ok" \
   MDB_HF_ZONEREC="$zonerec" MDB_HF_KEEPALIVE="$keepalive" MDB_HF_NTPSYNC="$ntpsync" MDB_HF_DAEMONS="$daemons" MDB_HF_NUMAPOL="$numapol" \
   "$MONGOSH" --nodb --quiet --eval '
-    const E = process.env;
+    const E = process.env, fs = require("fs"), F = {};
+    ["NUMA", "DF", "SCHED", "LIMITS", "MDLIST", "KMSG", "MDSTAT", "LSBLK"].forEach(k => {
+      try { F[k] = fs.readFileSync(E.MDB_HF_DIR + "/" + k, "utf8"); } catch (e) { F[k] = ""; } });
     const n = x => { const v = parseInt(x, 10); return isNaN(v) ? null : v; };
     const lines = s => (s || "").split("\n").filter(l => l.trim().length);
     const osp = (E.MDB_HF_OSREL || "").split("|");
-    const df = lines(E.MDB_HF_DF).map(l => { const c = l.split("\t");
+    const df = lines(F.DF).map(l => { const c = l.split("\t");
       return { filesystem: c[0], type: c[1], size_kb: n(c[2]), used_kb: n(c[3]), avail_kb: n(c[4]), use_pct: c[5], mount: c[6],
         options: (c[7] || "").split(",").filter(o => /^(rw|ro|noatime|relatime|strictatime|nodiratime|lazytime|atime)$/.test(o)).join(",") || null }; });
-    const sched = lines(E.MDB_HF_SCHED).map(l => { const c = l.split("\t"); return { device: c[0], scheduler: c[1], read_ahead_kb: n(c[2]) }; });
+    const sched = lines(F.SCHED).map(l => { const c = l.split("\t"); return { device: c[0], scheduler: c[1], read_ahead_kb: n(c[2]) }; });
     const limits = {};
-    lines(E.MDB_HF_LIMITS).forEach(l => { const m = l.match(/^Max (.+?)\s{2,}(\S+)\s+(\S+)(?:\s+(\S+))?\s*$/);
+    lines(F.LIMITS).forEach(l => { const m = l.match(/^Max (.+?)\s{2,}(\S+)\s+(\S+)(?:\s+(\S+))?\s*$/);
       if (m) limits[m[1].trim().toLowerCase().replace(/ /g, "_")] = { soft: m[2], hard: m[3], units: m[4] || "" }; });
-    const procs = lines(E.MDB_HF_MDLIST).map(l => { const c = l.split("\t");
+    const procs = lines(F.MDLIST).map(l => { const c = l.split("\t");
       return { pid: n(c[0]), process: c[1] || null, port: n(c[2]), dbpath: c[3] || null,
                replica_set: c[4] || null, role: c[5] || null, config_file: c[6] || null,
                open_files: { soft: c[7] || null, hard: c[8] || null },
                processes: { soft: c[9] || null, hard: c[10] || null } }; });
-    const kl = lines(E.MDB_HF_KMSG);
-    const blk = lines(E.MDB_HF_LSBLK).map(l => { const o = {};
+    const kl = lines(F.KMSG);
+    const blk = lines(F.LSBLK).map(l => { const o = {};
       l.replace(/(\w+)="([^"]*)"/g, (m, k, v) => { o[k] = v; return m; });
       return { name: o.NAME || null, type: o.TYPE || null, size: o.SIZE || null, fstype: o.FSTYPE || null,
                mountpoint: o.MOUNTPOINT || null, scheduler: o.SCHED || null, read_ahead_kb: n(o.RA) }; });
@@ -760,7 +866,7 @@ produce_host_facts() {
       time_sync: { ntp_synchronized: E.MDB_HF_NTPSYNC || null,
                    daemons: (E.MDB_HF_DAEMONS || "").split(" ").filter(d => d && d !== "numad") },
       numad_running: (E.MDB_HF_DAEMONS || "").split(" ").includes("numad"),
-      numa: (E.MDB_HF_NUMA || "").trim() || null,
+      numa: (F.NUMA || "").trim() || null,
       disk_scheduler: sched,
       filesystems: df,
       mongod: { pid: n(E.MDB_HF_PID), port: n(E.MDB_HF_PORT), limits: limits, numa_policy: E.MDB_HF_NUMAPOL || null },
@@ -770,11 +876,15 @@ produce_host_facts() {
       kernel_log: E.MDB_HF_KMSG_OK === "1"
         ? { readable: true, oom_kills: kl.filter(x => /killed process|oom-kill/i.test(x)).length, recent: kl.slice(-50) }
         : null,
-      software_raid: { present: E.MDB_HF_MDSTAT_OK === "1", mdstat: lines(E.MDB_HF_MDSTAT) },
+      software_raid: { present: E.MDB_HF_MDSTAT_OK === "1", mdstat: lines(F.MDSTAT) },
       block_devices: blk
     };
     print(JSON.stringify(out, null, 2));
-  '
+  ' 2>"$hfd/err")"; rc=$?
+  if [ "$rc" -eq 0 ] && [ -n "$out" ]; then printf '%s\n' "$out"; rm -rf "$hfd"; return 0; fi
+  echo "mongodb_collector: host facts not collected (mongosh exit $rc): $(tail -1 "$hfd/err" 2>/dev/null)" >&2
+  printf '{"error": "host facts not collected (mongosh exit %s)"}\n' "$rc"
+  rm -rf "$hfd"; return 1
 }
 
 TS_SUBTREE_JS='function pick(ss){return {
@@ -873,8 +983,11 @@ JS
 }
 
 produce_schema() {
-  mdb_run_js <<'JS'
+  MDB_SCHEMA_MAX="$SCHEMA_MAX_COLLECTIONS" mdb_run_js <<'JS'
 const SYS = ["admin", "local", "config"];
+const MAXC = Number(process.env.MDB_SCHEMA_MAX) || 2000;
+let seenStats = 0, seenIdx = 0, skipStats = 0, skipIdx = 0, checked = 0;
+const tick = () => { checked++; if (checked % 100 === 0) PROGRESS("\n  schema: " + checked + " collections checked"); };
 const out = { collected_at: new Date().toISOString() };
 const dbs = TRY(() => admin.runCommand({ listDatabases: 1 }).databases, []);
 let totDb = 0, totData = 0, totStore = 0, totIdx = 0, totIdxSize = 0, totColl = 0;
@@ -902,6 +1015,8 @@ top.forEach(d => {
   const names = TRY(() => sdb.getCollectionNames(), []);
   const cstats = [];
   names.forEach(n => {
+    if (seenStats >= MAXC) { skipStats++; return; }
+    seenStats++; tick();
     const st = TRY(() => sdb.getCollection(n).stats(), null);
     if (!st) return;
     cstats.push({ ns: st.ns, size: st.size, count: st.count, avgObjSize: st.avgObjSize,
@@ -911,7 +1026,7 @@ top.forEach(d => {
     const ixb = Number(st.totalIndexSize) || 0, stb = Number(st.storageSize) || 0;
     if (ixb >= 1073741824 && ixb > stb)
       idxGtData.push({ ns: st.ns, storageSize: stb, size: Number(st.size) || 0, totalIndexSize: ixb, nindexes: st.nindexes });
-    const ix = TRY(() => sdb.getCollection(n).aggregate([{ $indexStats: {} }]).toArray(), null);
+    const ix = TRY(() => sdb.getCollection(n).aggregate([{ $indexStats: {} }], { maxTimeMS: 60000 }).toArray(), null);
     if (Array.isArray(ix)) {
       ix.forEach(i => {
         if (i.name !== "_id_" && i.accesses && Number(i.accesses.ops) === 0)
@@ -938,6 +1053,8 @@ userDbs.forEach(d => {
   const names = TRY(() => sdb.getCollectionNames(), []);
   names.forEach(n => {
     if (n.startsWith("system.")) return;
+    if (seenIdx >= MAXC) { skipIdx++; return; }
+    seenIdx++; tick();
     const all = TRY(() => sdb.getCollection(n).getIndexes(), null);
     if (!Array.isArray(all)) return;
     const ns = d.name + "." + n;
@@ -966,65 +1083,72 @@ userDbs.forEach(d => {
 });
 out.redundant_indexes = redundant;
 out.duplicate_indexes = duplicates;
+out.schema_limits = { max_collections: MAXC, stats_skipped: skipStats, index_skipped: skipIdx };
+if (skipStats || skipIdx)
+  PROGRESS("\n  schema: over the cap of " + MAXC + " collections; " + skipStats + " + " + skipIdx +
+           " skipped (--schema-max-collections)\n");
 OUT(out);
 JS
 }
 
 write_manifest() {
   local file="$1" mode="$2" artifacts="$3" warnings="${4:-}" extra="${5:-}"
-  local fp; fp="$(printf '%s' "$HOSTNAME_S" | shasum -a 256 2>/dev/null | cut -c1-16)"
-  [ -z "$fp" ] && fp="$(printf '%s' "$HOSTNAME_S" | sha256sum 2>/dev/null | cut -c1-16)"
-  local arts="" a warns="" w
-  local IFS=,
-  for a in $artifacts; do
-    [ -z "$a" ] && continue
-    [ -n "$arts" ] && arts="$arts,"
-    arts="$arts{\"name\":\"$a\",\"schema_version\":1}"
-  done
-  local IFS=';'
-  for w in $warnings; do
-    [ -z "$w" ] && continue
-    [ -n "$warns" ] && warns="$warns,"
-    warns="$warns\"$w\""
-  done
-  cat > "$file" <<EOF
-{
-  "collector_version": "$COLLECTOR_VERSION",
-  "mc_kind": "$MC_KIND",
-  "mode": "$mode",
-  "generated_at": "$(date -u +%Y-%m-%dT%H:%M:%SZ)",
-  "server": {
-    "version": "$SERVER_VERSION",
-    "topology": "$TOPOLOGY",
-    "storage_engine": "$STORAGE_ENGINE",
-    "host": "$HOSTNAME_S",
-    "fcv": "$FCV",
-    "fingerprint": "$fp"
-  },
-  "artifacts": [ $arts ],
-  "warnings": [ $warns ]${extra:+,
-  $extra}
-}
-EOF
+  local fpin="$HOSTNAME_S"; [ "$REDACT" = "1" ] && fpin="$(redact_salt)$HOSTNAME_S"
+  local fp; fp="$(printf '%s' "$fpin" | shasum -a 256 2>/dev/null | cut -c1-16)"
+  [ -z "$fp" ] && fp="$(printf '%s' "$fpin" | sha256sum 2>/dev/null | cut -c1-16)"
+  local err=/dev/null; [ -d "${MDB_TMP:-}" ] && err="$MDB_TMP/mongosh.err"
+  MDB_MF_FILE="$file" MDB_MF_COLLECTOR_VERSION="$COLLECTOR_VERSION" MDB_MF_KIND="$MC_KIND" MDB_MF_MODE="$mode" \
+  MDB_MF_GENERATED_AT="$(date -u +%Y-%m-%dT%H:%M:%SZ)" MDB_MF_VERSION="$SERVER_VERSION" MDB_MF_TOPOLOGY="$TOPOLOGY" \
+  MDB_MF_STORAGE="$STORAGE_ENGINE" MDB_MF_HOST="$HOSTNAME_S" MDB_MF_FCV="$FCV" MDB_MF_FP="$fp" \
+  MDB_MF_ARTIFACTS="$artifacts" MDB_MF_WARNINGS="$warnings" MDB_MF_EXTRA="$extra" \
+  "$MONGOSH" --nodb --quiet --eval '
+    const E = process.env, fs = require("fs");
+    const m = {
+      collector_version: E.MDB_MF_COLLECTOR_VERSION || "", mc_kind: E.MDB_MF_KIND || "", mode: E.MDB_MF_MODE || "",
+      generated_at: E.MDB_MF_GENERATED_AT || "",
+      server: { version: E.MDB_MF_VERSION || "", topology: E.MDB_MF_TOPOLOGY || "", storage_engine: E.MDB_MF_STORAGE || "",
+                host: E.MDB_MF_HOST || "", fcv: E.MDB_MF_FCV || "", fingerprint: E.MDB_MF_FP || "" },
+      artifacts: (E.MDB_MF_ARTIFACTS || "").split(",").filter(a => a).map(a => ({ name: a, schema_version: 1 })),
+      warnings: (E.MDB_MF_WARNINGS || "").split(";").filter(w => w)
+    };
+    (E.MDB_MF_EXTRA || "").split("\n").forEach(l => {
+      const i = l.indexOf("="); if (i < 1) return;
+      const k = l.slice(0, i), v = l.slice(i + 1);
+      m[k] = /^-?[0-9]+$/.test(v) ? Number(v) : v === "true" ? true : v === "false" ? false : v;
+    });
+    fs.writeFileSync(E.MDB_MF_FILE, JSON.stringify(m, null, 2) + "\n");
+  ' 2>>"$err" || { echo "mongodb_collector: could not write $file" >&2; rm -f "$file"; return 1; }
 }
 
 timestamp() { date -u +%Y-%m-%d_%H%M%S; }
 
+redact_salt() {
+  local s; s="$(state_get redact_salt)"
+  if [ -z "$s" ]; then
+    s="$(od -An -tx1 -N16 /dev/urandom 2>/dev/null | tr -d ' \n')"
+    [ -n "$s" ] || s="$(printf '%04x' "$RANDOM" "$RANDOM" "$RANDOM" "$RANDOM" "$RANDOM" "$RANDOM" "$RANDOM" "$RANDOM")"
+    state_set "redact_salt=$s" >/dev/null 2>&1
+    s="$(state_get redact_salt)"
+  fi
+  printf '%s' "$s"
+}
+
 redact_host() {
-  local h="$1" sum=""
+  local h="$1" sum="" salt
   case "$h" in "" | 127.0.0.1 | localhost | ::1) printf '%s' "$h"; return 0 ;; esac
-  if command -v shasum >/dev/null 2>&1; then sum="$(printf '%s' "$h" | shasum -a 256)"
-  elif command -v sha256sum >/dev/null 2>&1; then sum="$(printf '%s' "$h" | sha256sum)"; fi
+  salt="$(redact_salt)"
+  if command -v shasum >/dev/null 2>&1; then sum="$(printf '%s' "$salt$h" | shasum -a 256)"
+  elif command -v sha256sum >/dev/null 2>&1; then sum="$(printf '%s' "$salt$h" | sha256sum)"; fi
   if [ -n "$sum" ]; then printf 'host-%s' "${sum:0:12}"; else printf 'host-redacted'; fi
 }
 
 uri_hosts() {
-  local hp="${1#*://}"; hp="${hp##*@}"; hp="${hp%%/*}"; hp="${hp%%\?*}"
-  printf '%s' "$hp"
+  parse_uri "$1"
+  local IFS=','; printf '%s' "${URI_HOSTS[*]}"
 }
 
 redact_workdir() {
-  MDB_RD_DIR="$1" MDB_RD_HOSTS="${HOSTNAME_S:-},$(uri_hosts "$MDB_URI")" "$MONGOSH" --nodb --quiet --eval '
+  MDB_RD_DIR="$1" MDB_RD_HOSTS="${HOSTNAME_S:-},$(uri_hosts "$MDB_URI")" MDB_RD_SALT="$(redact_salt)" "$MONGOSH" --nodb --quiet --eval '
     const fs = require("fs"), path = require("path"), zlib = require("zlib"), crypto = require("crypto");
     const dir = process.env.MDB_RD_DIR;
     const SKIP = new Set(["", "?", "localhost", "127.0.0.1", "::1", "*", "0.0.0.0", "::"]);
@@ -1064,7 +1188,7 @@ redact_workdir() {
     }
     const esc = s => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
     const map = [...hosts].sort((a, b) => b.length - a.length)
-      .map(h => [h, "host-" + crypto.createHash("sha256").update(h).digest("hex").slice(0, 12)]);
+      .map(h => [h, "host-" + crypto.createHash("sha256").update((process.env.MDB_RD_SALT || "") + h).digest("hex").slice(0, 12)]);
     const res = map.map(([h, r]) => [new RegExp("(?<![A-Za-z0-9_-])" + esc(h) + "(?![A-Za-z0-9_-])", "g"), r]);
     for (const p of files) {
       let s = read(p);
@@ -1114,12 +1238,17 @@ _oneshot_one() {
   elif [ "$hf" != "1" ]; then
     warnings="all_members:OS/host metrics not collected — run the collector on each host for those"
   fi
-  write_manifest "$work/manifest.json" "oneshot" "$artifacts" "$warnings"
   local tag; tag="$(sanitize_tag "$HOSTNAME_S")"
-  local path; path="$(make_bundle "mongodb_collector_${tag}_${ts}.tar.gz" "$work")"
+  local path
+  if ! write_manifest "$work/manifest.json" "oneshot" "$artifacts" "$warnings" \
+     || ! path="$(make_bundle "mongodb_collector_${tag}_${ts}.tar.gz" "$work")"; then
+    echo "${C_YELLOW}  ! bundle not written${C_RESET}" >&2
+    MDB_URI="$saved"; return 1
+  fi
+  MDB_URI="$saved"
   echo "${C_GREEN}  bundle:${C_RESET} $path" >&2
   echo "$path"
-  MDB_URI="$saved"
+  return 0
 }
 
 run_oneshot() {
@@ -1136,7 +1265,7 @@ run_oneshot() {
       echo "${C_DIM}  member ${hp} (${state})${C_RESET}" >&2
       if _oneshot_one "$(member_uri "$MDB_URI" "$hp")" 0; then ok=$((ok + 1)); else skipped="${skipped:+$skipped }$hp"; fi
     done <<< "$members"
-    [ -n "$skipped" ] && echo "${C_YELLOW}  ! not collected (down/unreachable): ${skipped}${C_RESET}" >&2
+    [ -n "$skipped" ] && echo "${C_YELLOW}  ! not collected (down, unreachable or bundle failed): ${skipped}${C_RESET}" >&2
     [ "$ok" -gt 0 ]
   else
     echo "${C_DIM}  collecting server status / parameters / checks...${C_RESET}" >&2
@@ -1145,6 +1274,12 @@ run_oneshot() {
 }
 
 _state_file() { echo "${OUTPUT_ROOT:-$PWD}/.collector_state"; }
+write_private_file() {
+  rm -f "$1" 2>/dev/null
+  if ( umask 077; set -C; printf '%s' "$2" > "$1" ) 2>/dev/null && chmod 600 "$1" 2>/dev/null; then return 0; fi
+  echo "mongodb_collector: could not write $1" >&2
+  return 1
+}
 state_set() {
   local sf tmp kv key keys=""
   for kv in "$@"; do
@@ -1158,12 +1293,26 @@ state_set() {
   [ -n "$keys" ] || return 0
   sf="$(_state_file)"
   tmp="$(mktemp "${sf}.XXXXXX" 2>/dev/null)" || return 0
-  if { [ ! -f "$sf" ] || awk -v keys="^($keys)=" '$0 !~ keys' "$sf"; } > "$tmp" &&
-     printf '%s\n' "$@" >> "$tmp" && mv -f "$tmp" "$sf"; then
-    return 0
+  if ! _state_lock "$sf"; then
+    rm -f "$tmp"; echo "mongodb_collector: session state is locked ($sf.lock); not saved" >&2; return 1
   fi
-  rm -f "$tmp"
+  if chmod 600 "$tmp" && { [ ! -f "$sf" ] || awk -v keys="^($keys)=" '$0 !~ keys' "$sf"; } > "$tmp" &&
+     printf '%s\n' "$@" >> "$tmp" && mv -f "$tmp" "$sf"; then
+    rmdir "$sf.lock" 2>/dev/null; return 0
+  fi
+  rm -f "$tmp"; rmdir "$sf.lock" 2>/dev/null
   return 1
+}
+_state_lock() {
+  local d="$1.lock" end=$(( SECONDS + 5 )) n=0
+  while :; do
+    mkdir "$d" 2>/dev/null && return 0
+    if (( n++ % 20 == 0 )) && [ -n "$(find "$d" -maxdepth 0 -mmin +1 2>/dev/null)" ]; then
+      rmdir "$d" 2>/dev/null; continue
+    fi
+    (( SECONDS < end )) || return 1
+    sleep 0.05
+  done
 }
 state_get() {
   local sf; sf="$(_state_file)"
@@ -1171,13 +1320,21 @@ state_get() {
   [ -f "$sf" ] && sed -n "s/^$1=//p" "$sf" | tail -1
 }
 
-_uptime_of() {
-  grep -oE '"uptime":[0-9]+' "$1" 2>/dev/null | head -1 | grep -oE '[0-9]+'
+_json_top() {
+  [ -r "$1" ] || return 0
+  MDB_JT_FILE="$1" MDB_JT_KEY="$2" MDB_JT_AS="$3" "$MONGOSH" --nodb --quiet --eval '
+    try {
+      const E = process.env, j = JSON.parse(require("fs").readFileSync(E.MDB_JT_FILE, "utf8"));
+      let v = (j && typeof j === "object") ? j[E.MDB_JT_KEY] : undefined;
+      if (v && typeof v === "object") v = v.$numberLong ?? v.$numberInt ?? v.$numberDouble;
+      if (E.MDB_JT_AS === "int") {
+        const n = Math.floor(Number(v));
+        if (v != null && v !== "" && isFinite(n)) print(String(n));
+      } else if (typeof v === "string") print(v);
+    } catch (e) { }' 2>/dev/null
 }
-
-_host_of() {
-  grep -oE '"host":"[^"]*"' "$1" 2>/dev/null | head -1 | sed 's/^"host":"//; s/"$//'
-}
+_uptime_of() { _json_top "$1" uptime int; }
+_host_of()   { _json_top "$1" host str; }
 
 _pair_snap1() {
   local d="$1" saved="$MDB_URI"
@@ -1253,10 +1410,12 @@ run_pair() {
   if [ "$n" = 0 ]; then
     rm -rf "$wd"; echo "${C_RED}  snapshot 1 failed: no server could be reached${C_RESET}" >&2; return 1
   fi
-  local urifile="$wd/.uri"; ( umask 077; printf '%s' "$seed" > "$urifile" )
+  local urifile="$wd/.uri"
+  write_private_file "$urifile" "$seed" || { rm -rf "$wd"; return 1; }
 
   local -a fargs=(--mode=pair-finalizer --uri-file="$urifile" --output-dir="$root")
   [ "$REDACT" = "1" ] && fargs+=(--redact)
+  fargs+=(--js-timeout="$JS_TIMEOUT" --schema-max-collections="$SCHEMA_MAX_COLLECTIONS")
   PAIR_WORKDIR="$wd" PAIR_DURATION_SEC="$du" PAIR_SNAP1_AT="$snap1_at" PAIR_TS="$ts" PAIR_TAG="$tag" \
     detach_run "$root/.pair_finalizer.log" bash "$SELF" "${fargs[@]}"
   local pid=$DETACHED_PID
@@ -1307,7 +1466,7 @@ _pair_finish() {
   local artifacts="snap1/server_status.json,snap1/checks.json,snap2/server_status.json,snap2/checks.json,parameters.json"
   [ -s "$d/host_facts.json" ] && artifacts="${artifacts},host_facts.json"
   local extra
-  extra="$(printf '"snap1_at":"%s","snap2_at":"%s","duration_sec":%s,"restart_between_snaps":%s' \
+  extra="$(printf 'snap1_at=%s\nsnap2_at=%s\nduration_sec=%s\nrestart_between_snaps=%s' \
            "$snap1_at" "$snap2_at" "$elapsed" "$restart")"
   write_manifest "$d/manifest.json" "pair" "$artifacts" "$warnings" "$extra"
   rm -f "$d/meta" "$d/target" "$d/.uri"
@@ -1321,13 +1480,13 @@ pair_finalizer_main() {
   local ts="${PAIR_TS:-$(timestamp)}"
   [ -d "$wd" ] || { echo "pair finalizer: workdir missing" >&2; return 1; }
   local start elapsed=0 chunk=60 sp
-  start=$(date +%s); [ "$du" -lt "$chunk" ] && chunk="$du"
+  start=$SECONDS; [ "$du" -lt "$chunk" ] && chunk="$du"
   trap 'PAIR_STOP=1' INT TERM
   while [ "$elapsed" -lt "$du" ] && [ "$PAIR_STOP" -eq 0 ]; do
     chunk=$(( du - elapsed )); [ "$chunk" -gt 60 ] && chunk=60
     sleep "$chunk" & sp=$!
     wait "$sp" 2>/dev/null; kill "$sp" 2>/dev/null
-    elapsed=$(( $(date +%s) - start ))
+    elapsed=$(( SECONDS - start ))
   done
   trap - INT TERM
 
@@ -1382,11 +1541,15 @@ run_security() {
   local work="$MDB_TMP/security"; mkdir -p "$work"
   echo "${C_DIM}  running security audit...${C_RESET}" >&2
   produce_security > "$work/security.json"
-  write_manifest "$work/manifest.json" "security" "security.json"
   local tag; tag="$(sanitize_tag "$HOSTNAME_S")"
-  local path; path="$(make_bundle "mongodb_collector_security_${tag}_${ts}.tar.gz" "$work")"
+  local path
+  if ! write_manifest "$work/manifest.json" "security" "security.json" \
+     || ! path="$(make_bundle "mongodb_collector_security_${tag}_${ts}.tar.gz" "$work")"; then
+    echo "${C_YELLOW}  ! bundle not written${C_RESET}" >&2; return 1
+  fi
   echo "${C_GREEN}  bundle:${C_RESET} $path" >&2
   echo "$path"
+  return 0
 }
 
 run_schema() {
@@ -1394,47 +1557,74 @@ run_schema() {
   local work="$MDB_TMP/schema"; mkdir -p "$work"
   echo "${C_DIM}  running schema audit (may take a while on large deployments)...${C_RESET}" >&2
   produce_schema > "$work/schema.json"
-  write_manifest "$work/manifest.json" "schema" "schema.json"
   local tag; tag="$(sanitize_tag "$HOSTNAME_S")"
-  local path; path="$(make_bundle "mongodb_collector_schema_${tag}_${ts}.tar.gz" "$work")"
+  local path
+  if ! write_manifest "$work/manifest.json" "schema" "schema.json" \
+     || ! path="$(make_bundle "mongodb_collector_schema_${tag}_${ts}.tar.gz" "$work")"; then
+    echo "${C_YELLOW}  ! bundle not written${C_RESET}" >&2; return 1
+  fi
   echo "${C_GREEN}  bundle:${C_RESET} $path" >&2
   echo "$path"
+  return 0
+}
+
+_os_bytes_init() { OS_BYTES=0; [ -f "$1" ] && OS_BYTES="$(wc -c < "$1" | tr -d ' ')"; }
+_os_append() {
+  if (( OS_BYTES + ${#2} > OS_NDJSON_MAX )); then : > "$1.capped"; return 1; fi
+  printf '%s' "$2" >> "$1"; OS_BYTES=$(( OS_BYTES + ${#2} ))
 }
 
 os_collect_vmstat() {
-  local iv="$1" out="$2" sb=""
+  local iv="$1" out="$2" sb="" vp="" line
+  trap '[ -n "$vp" ] && kill "$vp" 2>/dev/null; exit 0' TERM
+  _os_bytes_init "$out"
   command -v stdbuf >/dev/null 2>&1 && sb="stdbuf -oL"
-  LC_ALL=C $sb vmstat -n "$iv" 2>/dev/null | { read -r _; read -r _
-    while IFS= read -r line; do
-      set -- $line
-      [ $# -ge 17 ] || continue
-      printf '{"ts":"%s","r":%s,"b":%s,"swpd":%s,"free":%s,"buff":%s,"cache":%s,"si":%s,"so":%s,"bi":%s,"bo":%s,"in":%s,"cs":%s,"us":%s,"sy":%s,"id":%s,"wa":%s,"st":%s}\n' \
-        "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$1" "$2" "$3" "$4" "$5" "$6" "$7" "$8" "$9" "${10}" "${11}" "${12}" "${13}" "${14}" "${15}" "${16}" "${17}" >> "$out"
-    done
-  }
+  exec 3< <(echo "$BASHPID"; exec env LC_ALL=C $sb vmstat -n "$iv" 2>/dev/null)
+  read -r vp <&3; read -r _ <&3; read -r _ <&3
+  local -a f
+  while read -r -a f <&3; do
+    [ ${#f[@]} -ge 17 ] || continue
+    [[ "${f[*]:0:17}" =~ ^[0-9]+( [0-9]+){16}$ ]] || continue
+    printf -v line '{"ts":"%s","r":%s,"b":%s,"swpd":%s,"free":%s,"buff":%s,"cache":%s,"si":%s,"so":%s,"bi":%s,"bo":%s,"in":%s,"cs":%s,"us":%s,"sy":%s,"id":%s,"wa":%s,"st":%s}\n' \
+      "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "${f[@]:0:17}"
+    _os_append "$out" "$line" || break
+  done
+  kill "$vp" 2>/dev/null; exec 3<&-
 }
 
 os_collect_free() {
+  local sp="" chunk
+  trap '[ -n "$sp" ] && kill "$sp" 2>/dev/null; exit 0' TERM
+  _os_bytes_init "$2"
   while :; do
-    LC_ALL=C free -m 2>/dev/null | awk -v ts="$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
-      '/^Mem:/{printf "{\"ts\":\"%s\",\"total\":%s,\"used\":%s,\"free\":%s,\"shared\":%s,\"buffcache\":%s,\"available\":%s}\n", ts,$2,$3,$4,$5,$6,$7}' >> "$2"
-    sleep "$1"
+    chunk="$(LC_ALL=C free -m 2>/dev/null | awk -v ts="$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+      '/^Mem:/{printf "{\"ts\":\"%s\",\"total\":%s,\"used\":%s,\"free\":%s,\"shared\":%s,\"buffcache\":%s,\"available\":%s}\n", ts,$2,$3,$4,$5,$6,$7}')"
+    if [ -n "$chunk" ]; then _os_append "$2" "$chunk"$'\n' || break; fi
+    sleep "$1" & sp=$!; wait "$sp"; sp=""
   done
 }
 
 os_collect_network() {
+  local sp="" chunk
+  trap '[ -n "$sp" ] && kill "$sp" 2>/dev/null; exit 0' TERM
+  _os_bytes_init "$2"
   while :; do
-    awk -v ts="$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+    chunk="$(awk -v ts="$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
       'NR>2{gsub(/:/," "); if ($1!="lo") printf "{\"ts\":\"%s\",\"iface\":\"%s\",\"rx_bytes\":%s,\"tx_bytes\":%s}\n", ts,$1,$2,$10}' \
-      /proc/net/dev >> "$2"
-    sleep "$1"
+      /proc/net/dev)"
+    if [ -n "$chunk" ]; then _os_append "$2" "$chunk"$'\n' || break; fi
+    sleep "$1" & sp=$!; wait "$sp"; sp=""
   done
 }
 
 os_collect_iostat() {
-  local -a cols; local ts=""
+  local -a cols; local ts="" ip="" line
   local sb=""; command -v stdbuf >/dev/null 2>&1 && sb="stdbuf -oL"
-  LC_ALL=C $sb iostat -dxk "$1" 2>/dev/null | while IFS= read -r line; do
+  trap '[ -n "$ip" ] && kill "$ip" 2>/dev/null; exit 0' TERM
+  _os_bytes_init "$2"
+  exec 3< <(echo "$BASHPID"; exec env LC_ALL=C $sb iostat -dxk "$1" 2>/dev/null)
+  read -r ip <&3
+  while IFS= read -r line <&3; do
     case "$line" in
       Device*) read -ra cols <<< "$line"; ts="$(date -u +%Y-%m-%dT%H:%M:%SZ)"; continue ;;
       Linux*|"") continue ;;
@@ -1449,8 +1639,9 @@ os_collect_iostat() {
       case "$val" in ''|*[!0-9.]*) val="\"$val\"" ;; esac
       obj="$obj,\"$key\":$val"
     done
-    printf '%s}\n' "$obj" >> "$2"
+    _os_append "$2" "$obj}"$'\n' || break
   done
+  kill "$ip" 2>/dev/null; exec 3<&-
 }
 
 _write_sampler_js() {
@@ -1498,6 +1689,7 @@ function oplogWindowH() {
   return a ? { oplogWindowH: a.window_h, oplogSizeMB: a.size_mb } : { oplogWindowH: null };
 }
 while (true) {
+  const loopStart = Date.now();   // samples start every INTERVAL_MS: the sample's own time is not added
   const ss = TRY(() => admin.serverStatus(), null);
   const now = new Date();
   if (ss) {
@@ -1514,7 +1706,8 @@ while (true) {
   }
   if (typeof DURATION_MS === "number" && !isNaN(DURATION_MS) && DURATION_MS > 0 &&
       (Date.now() - start) + INTERVAL_MS > DURATION_MS) break;
-  sleep(INTERVAL_MS);
+  const wait = INTERVAL_MS - (Date.now() - loopStart);   // sample slower than the interval: next one at once
+  if (wait > 0) sleep(wait);
 }
 JS
   } > "$file"
@@ -1549,12 +1742,14 @@ run_timeseries() {
     return 1
   fi
 
-  local urifile="$root/.timeseries.uri"; ( umask 077; printf '%s' "$MDB_URI" > "$urifile" )
+  local urifile="$root/.timeseries.uri"
+  write_private_file "$urifile" "$MDB_URI" || return 1
   local -a rargs=(--mode=timeseries-runner --uri-file="$urifile" --output-dir="$root"
                   --interval="$INTERVAL" --skip-missing-tools)
   [ -n "$DURATION" ]          && rargs+=(--duration="$DURATION")
   if [ "$ALL_MEMBERS" = "1" ]; then rargs+=(--all-members); else rargs+=(--this-server-only); fi
   [ "$REDACT" = "1" ]         && rargs+=(--redact)
+  rargs+=(--js-timeout="$JS_TIMEOUT" --schema-max-collections="$SCHEMA_MAX_COLLECTIONS")
   local scope="this server only"; [ "$ALL_MEMBERS" = "1" ] && scope="all members"
   state_set "ts_pid=" "ts_completed_at=" "ts_bundles=" "ts_interval=$(fmt_seconds "$iv")" "ts_started_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)" "ts_scope=$scope"
   local stamp expected ends=""; stamp="$(timestamp)"
@@ -1580,7 +1775,7 @@ run_timeseries() {
 
   trap '_ts_front_stop' INT TERM
   trap 'exit 129' HUP
-  while kill -0 "$TS_RUNNER_PID" 2>/dev/null; do sleep 1 & wait $! 2>/dev/null; done
+  wait_gone "$TS_RUNNER_PID"
   set_default_traps
   rm -f "$urifile"
 
@@ -1590,8 +1785,9 @@ run_timeseries() {
     tail -5 "$root/.timeseries_runner.log" >&2 2>/dev/null
     return 1
   fi
-  local IFS=';'
-  for b in $bundles; do echo "${C_GREEN}  bundle:${C_RESET} $b" >&2; echo "$b"; done
+  local -a blist=()
+  IFS=';' read -r -a blist <<< "$bundles"
+  for b in "${blist[@]}"; do [ -n "$b" ] || continue; echo "${C_GREEN}  bundle:${C_RESET} $b" >&2; echo "$b"; done
 }
 
 SAMPLER_PID=""
@@ -1648,6 +1844,8 @@ _timeseries_main() {
   local gapw; gapw="$(_ts_gap_warning "$ndjson")"
   [ -n "$gapw" ] && echo "${C_YELLOW}  ! ${gapw#sample_gaps:} gap(s) in the series (server unreachable)${C_RESET}" >&2
   gzip -f "$ndjson"
+  local capw; capw="$(_ts_os_cap_warning "$work")"
+  [ -n "$capw" ] && echo "${C_YELLOW}  ! OS metrics stopped at the ${OS_NDJSON_MAX}-byte file cap: ${capw#os_capped:}${C_RESET}" >&2
   local osf; for osf in os_vmstat os_iostat os_free os_net; do
     if [ -s "$work/$osf.ndjson" ]; then gzip -f "$work/$osf.ndjson"; os_artifacts="${os_artifacts},$osf.ndjson.gz"
     else rm -f "$work/$osf.ndjson"; fi
@@ -1655,14 +1853,29 @@ _timeseries_main() {
   local warnings=""
   [ ${#OS_TOOLS_MISSING[@]} -gt 0 ] && warnings="$(IFS=,; echo "os_tools_missing:${OS_TOOLS_MISSING[*]}")"
   [ -n "$gapw" ] && warnings="${warnings:+$warnings;}$gapw"
-  write_manifest "$work/manifest.json" "timeseries" \
-    "server_status.ndjson.gz,parameters.json,checks.json${os_artifacts}" "$warnings"
+  [ -n "$capw" ] && warnings="${warnings:+$warnings;}$capw"
   local tag; tag="$(sanitize_tag "$HOSTNAME_S")"
-  local path; path="$(make_bundle "mongodb_collector_timeseries_${tag}_${ts}.tar.gz" "$work")"
-  [ -n "$path" ] && TS_BUNDLES="${TS_BUNDLES:+$TS_BUNDLES;}$path"
+  local path
+  if ! write_manifest "$work/manifest.json" "timeseries" \
+       "server_status.ndjson.gz,parameters.json,checks.json${os_artifacts}" "$warnings" \
+     || ! path="$(make_bundle "mongodb_collector_timeseries_${tag}_${ts}.tar.gz" "$work")"; then
+    echo "${C_YELLOW}  ! bundle not written${C_RESET}" >&2
+    rm -rf "$work"; return 1
+  fi
+  TS_BUNDLES="${TS_BUNDLES:+$TS_BUNDLES;}$path"
   rm -rf "$work"
   echo "${C_GREEN}  bundle:${C_RESET} $path" >&2
   echo "$path"
+  return 0
+}
+
+_ts_os_cap_warning() {
+  local w="$1" osf names=""
+  for osf in os_vmstat os_iostat os_free os_net; do
+    if [ -e "$w/$osf.ndjson.capped" ]; then names="${names:+$names,}${osf#os_}"; rm -f "$w/$osf.ndjson.capped"; fi
+  done
+  [ -n "$names" ] && echo "os_capped:$names"
+  return 0
 }
 
 _ts_gap_warning() {
@@ -1675,7 +1888,7 @@ _ts_late_member() {
   local w="$1" iv="$2" du="$3" t0="$4" left=""
   while :; do
     if [ -n "$du" ]; then
-      left=$(( du - ($(date +%s) - t0) ))
+      left=$(( du - (SECONDS - t0) ))
       [ "$left" -lt "$iv" ] && return 0
     fi
     run_capability_probe >/dev/null 2>&1 && break
@@ -1684,7 +1897,7 @@ _ts_late_member() {
   produce_parameters > "$w/parameters.json"
   produce_checks     > "$w/checks.json"
   printf '%s\n' "$HOSTNAME_S" "$SERVER_VERSION" "$TOPOLOGY" "$STORAGE_ENGINE" "$FCV" \
-    "$(( $(date +%s) - t0 ))" > "$w/meta"
+    "$(( SECONDS - t0 ))" > "$w/meta"
   _write_sampler_js "$w/sampler.js" "$iv" "$left"
   MDB_URI="$MDB_URI" exec "$MONGOSH" --nodb --quiet --file "$w/sampler.js" \
     >>"$w/server_status.ndjson" 2>>"$MDB_TMP/mongosh.err"
@@ -1707,7 +1920,7 @@ run_ts_all_members() {
   echo "${C_DIM}  --all-members: sampling ${#muris[@]} member(s) every $(fmt_seconds "$iv") ${du_disp} (DB metrics only)${C_RESET}" >&2
 
   local ts saved i t0
-  ts="${TS_STAMP:-$(timestamp)}"; saved="$MDB_URI"; t0="$(date +%s)"
+  ts="${TS_STAMP:-$(timestamp)}"; saved="$MDB_URI"; t0=$SECONDS
   local -a works=() tags=() hosts=() vers=() topos=() stores=() fcvs=() lates=()
   SAMPLER_PIDS=()
   for i in "${!muris[@]}"; do
@@ -1747,6 +1960,7 @@ run_ts_all_members() {
   set_default_traps
 
   echo "${C_DIM}  finalizing ${#works[@]} member bundle(s)...${C_RESET}" >&2
+  local ts_failed=0 ts_written=0
   for i in "${!works[@]}"; do
     local w="${works[$i]}" latew=""
     if [ "${lates[$i]}" = "1" ]; then
@@ -1769,23 +1983,24 @@ run_ts_all_members() {
     gzip -f "$w/server_status.ndjson"
     HOSTNAME_S="${hosts[$i]}"; SERVER_VERSION="${vers[$i]}"; TOPOLOGY="${topos[$i]}"
     STORAGE_ENGINE="${stores[$i]}"; FCV="${fcvs[$i]}"
-    write_manifest "$w/manifest.json" "timeseries" \
-      "server_status.ndjson.gz,parameters.json,checks.json" \
-      "all_members:OS metrics not collected — run the collector on each host for those${latew:+;$latew}${gapw:+;$gapw}"
-    local path; path="$(make_bundle "mongodb_collector_timeseries_${tags[$i]}_${ts}.tar.gz" "$w")"
-    [ -n "$path" ] && TS_BUNDLES="${TS_BUNDLES:+$TS_BUNDLES;}$path"
+    local path
+    if ! write_manifest "$w/manifest.json" "timeseries" \
+         "server_status.ndjson.gz,parameters.json,checks.json" \
+         "all_members:OS metrics not collected — run the collector on each host for those${latew:+;$latew}${gapw:+;$gapw}" \
+       || ! path="$(make_bundle "mongodb_collector_timeseries_${tags[$i]}_${ts}.tar.gz" "$w")"; then
+      echo "${C_YELLOW}  ! ${hosts[$i]}: bundle not written${C_RESET}" >&2
+      ts_failed=$((ts_failed + 1)); continue
+    fi
+    TS_BUNDLES="${TS_BUNDLES:+$TS_BUNDLES;}$path"; ts_written=$((ts_written + 1))
     echo "${C_GREEN}  bundle:${C_RESET} $path" >&2
     echo "$path"
   done
+  [ "$ts_failed" -eq 0 ] || [ "$ts_written" -gt 0 ]
 }
 
 ts_stop() {
   [ -n "$SAMPLER_PID" ] && kill "$SAMPLER_PID" 2>/dev/null
-  local p; for p in "${OS_PIDS[@]:-}"; do
-    [ -n "$p" ] || continue
-    command -v pkill >/dev/null 2>&1 && pkill -TERM -P "$p" 2>/dev/null
-    kill "$p" 2>/dev/null
-  done
+  local p; for p in "${OS_PIDS[@]:-}"; do [ -n "$p" ] && kill "$p" 2>/dev/null; done
 }
 
 ts_stop_all() {
@@ -1794,14 +2009,27 @@ ts_stop_all() {
 
 detach_run() {
   local log="$1"; shift
+  local pidf i p=""
+  pidf="$(mktemp "${MDB_TMP:-${TMPDIR:-/tmp}}/detach.XXXXXX")" || pidf=""
+  local -a wrap=(sh -c 'if [ -n "$1" ]; then echo $$ > "$1"; fi; shift; exec "$@"' sh "$pidf" "$@")
   if command -v setsid >/dev/null 2>&1; then
-    setsid "$@" > "$log" 2>&1 < /dev/null &
+    setsid "${wrap[@]}" > "$log" 2>&1 < /dev/null &
   elif command -v perl >/dev/null 2>&1; then
-    perl -MPOSIX -e 'POSIX::setsid(); exec { $ARGV[0] } @ARGV or die "exec: $!\n"' "$@" > "$log" 2>&1 < /dev/null &
+    perl -MPOSIX -e 'my $s = POSIX::setsid();
+      if (!defined $s || $s < 0) { my $c = fork(); die "fork: $!\n" unless defined $c; exit 0 if $c; POSIX::setsid(); }
+      exec { $ARGV[0] } @ARGV or die "exec: $!\n"' "${wrap[@]}" > "$log" 2>&1 < /dev/null &
   else
-    nohup "$@" > "$log" 2>&1 < /dev/null &
+    nohup "${wrap[@]}" > "$log" 2>&1 < /dev/null &
   fi
   DETACHED_PID=$!
+  if [ -n "$pidf" ]; then
+    for (( i = 0; i < 50; i++ )); do
+      [ -s "$pidf" ] && { read -r p < "$pidf"; break; }
+      sleep 0.1
+    done
+    rm -f "$pidf"
+    valid_pid "$p" && DETACHED_PID="$p"
+  fi
 }
 
 explain_connect_failure() {
@@ -1867,17 +2095,14 @@ connection_wizard() {
   read -e -r -p "  Host        [127.0.0.1]: " host
   case "${host:-}" in
     mongodb://*|mongodb+srv://*)
-      local rest="${host#*://}"; rest="${rest%%/*}"
-      if [[ "$host" == *@* ]]; then CONN_URI="$host"; return 0; fi
-      printf '  %sThe string has no user: the next prompts add it.%s\n' "$C_YELLOW" "$C_RESET" >&2
-      host="$rest" ;;
+      parse_uri "$host"
+      if [ -n "$URI_CRED" ]; then CONN_URI="$host"; return 0; fi
+      printf '  %sThe string has no user: the next prompts add it (first host: %s).%s\n' "$C_YELLOW" "${URI_HOSTS[0]:-}" "$C_RESET" >&2
+      host="${URI_HOSTS[0]:-}" ;;
   esac
-  CONN_HOST="${host:-127.0.0.1}"
-  local port_given=""
-  case "$CONN_HOST" in
-    *:*:*) ;;
-    *:[0-9]*) port_given="${CONN_HOST##*:}"; CONN_HOST="${CONN_HOST%:*}" ;;
-  esac
+  parse_uri "${host:-127.0.0.1}"
+  CONN_HOST="$(hp_host "${URI_HOSTS[0]:-127.0.0.1}")"
+  local port_given; port_given="$(hp_port "${URI_HOSTS[0]:-}")"
   if ! is_atlas_host "$CONN_HOST"; then
     if [ -n "$port_given" ]; then CONN_PORT="$port_given"
     else read -e -r -p "  Port        [27017]: " port; CONN_PORT="${port:-27017}"; fi
@@ -1904,11 +2129,11 @@ ask_output_dir() {
   [ "$OUTPUT_ASK" = "1" ] && [ -t 0 ] || return 0
   local d; read -e -r -p "  Save output to [$OUTPUT_ROOT]: " d || return 0
   if [ -n "$d" ]; then OUTPUT_ROOT="${d/#\~/$HOME}"; fi
-  check_output_dir
+  check_output_dir || exit 1
 }
 check_output_dir() {
   mkdir -p "$OUTPUT_ROOT" 2>/dev/null && [ -w "$OUTPUT_ROOT" ] || {
-    echo "mongodb_collector: output directory is not writable: $OUTPUT_ROOT" >&2; exit 1; }
+    echo "mongodb_collector: output directory is not writable: $OUTPUT_ROOT" >&2; return 1; }
 }
 
 render_header() {
@@ -1948,6 +2173,7 @@ proc_gone() {
   return 1
 }
 pid_alive() { valid_pid "${1:-}" && ! proc_gone "$1"; }
+wait_gone() { while ! proc_gone "${1:-}"; do sleep 1 & wait $! 2>/dev/null; done; }
 worker_pid() {
   local pid="$1" mode="$2" uid cmd=""
   pid_alive "$pid" || return 0
@@ -2477,14 +2703,17 @@ menu_finalize() {
     fi
     return 0
   fi
-  local more="" audits
-  audits="$(printf '%s\n' $items | grep -v -x one-time | tr '\n' ' ')"; audits="${audits% }"
+  local more="" audits x
+  local -a item_list=() audit_list=()
+  read -r -a item_list <<< "$items"
+  for x in "${item_list[@]}"; do [ "$x" = one-time ] || audit_list+=("$x"); done
+  audits="${audit_list[*]}"
   if [ -n "$bundle" ]; then
-    [ -n "$audits" ] && { repack_bundle "$bundle" "$(session_dir)" $audits || return 1; }
+    [ -n "$audits" ] && { repack_bundle "$bundle" "$(session_dir)" "${audit_list[@]}" || return 1; }
     path="$bundle"
     case " $items " in *" one-time "*) more="$(bundle_one_time | tr '\n' ';')" ;; esac
   else
-    path="$(bundle_session "$(session_dir)" $items)" || return 1
+    path="$(bundle_session "$(session_dir)" "${item_list[@]}")" || return 1
     case " $items " in *" one-time "*) more="$(bundle_oneshot_members | tr '\n' ';')" ;; esac
   fi
   more="${more%;}"
@@ -2531,22 +2760,24 @@ auto_pack_session() {
   [ -f "$bundle" ] || return 0
   items="$(session_items | tr '\n' ' ')"; items="${items% }"
   [ -n "$items" ] || return 0
-  audits="$(printf '%s\n' $items | grep -v -x one-time | tr '\n' ' ')"; audits="${audits% }"
-  [ -n "$audits" ] && { repack_bundle "$bundle" "$(session_dir)" $audits || return 1; }
+  local x; local -a item_list=() audit_list=()
+  read -r -a item_list <<< "$items"
+  for x in "${item_list[@]}"; do [ "$x" = one-time ] || audit_list+=("$x"); done
+  audits="${audit_list[*]}"
+  [ ${#audit_list[@]} -gt 0 ] && { repack_bundle "$bundle" "$(session_dir)" "${audit_list[@]}" || return 1; }
   case " $items " in *" one-time "*) bundle_one_time | while IFS= read -r b; do echo "one-time bundle: $b" >&2; done ;; esac
   state_set "last_packaged=$bundle" "last_packaged_items=$items" "last_packaged_at=$(now_short)"
   rm -f "$(session_dir)/security.json" "$(session_dir)/schema.json"
   rm -rf "$(session_dir)/oneshot"
 }
 rewrite_artifacts() {
-  local m="$1" csv="$2" items="" n
-  local IFS=','
-  for n in $csv; do
-    [ -n "$items" ] && items="$items,"
-    items="$items{\"name\":\"$n\",\"schema_version\":1}"
-  done
-  awk -v line="  \"artifacts\": [ $items ]," '/^  "artifacts": \[/ { print line; next } { print }' "$m" > "$m.tmp" \
-    && mv "$m.tmp" "$m"
+  local err=/dev/null; [ -d "${MDB_TMP:-}" ] && err="$MDB_TMP/mongosh.err"
+  MDB_MF_FILE="$1" MDB_MF_ARTIFACTS="$2" "$MONGOSH" --nodb --quiet --eval '
+    const E = process.env, fs = require("fs");
+    const m = JSON.parse(fs.readFileSync(E.MDB_MF_FILE, "utf8"));
+    m.artifacts = (E.MDB_MF_ARTIFACTS || "").split(",").filter(a => a).map(a => ({ name: a, schema_version: 1 }));
+    fs.writeFileSync(E.MDB_MF_FILE + ".tmp", JSON.stringify(m, null, 2) + "\n");
+  ' 2>>"$err" && mv "$1.tmp" "$1" || { rm -f "$1.tmp"; echo "mongodb_collector: could not update $1" >&2; return 1; }
 }
 bundle_session() {
   local src="$1"; shift
@@ -2623,15 +2854,15 @@ add_member() {
   local host port hp cur listed
   read -e -r -p "  Host (name or IP, or host:port; a pasted URI works): " host || return 0
   [ -n "$host" ] || return 0
-  host="${host#*://}"; host="${host##*@}"; host="${host%%/*}"; host="${host%%\?*}"
-  case "$host" in
-    *:*:*) echo "  IPv6 addresses are not supported here; use the host name." >&2; return 1 ;;
-    *:[0-9]*) port="${host##*:}"; host="${host%:*}" ;;
-    *) if is_atlas_host "$host"; then port=27017
-       else read -e -r -p "  Port        [27017]: " port; port="${port:-27017}"; fi ;;
-  esac
+  parse_uri "$host"
+  host="$(hp_host "${URI_HOSTS[0]:-}")"; port="$(hp_port "${URI_HOSTS[0]:-}")"
+  if [ -z "$port" ]; then
+    if is_atlas_host "$host"; then port=27017
+    else read -e -r -p "  Port        [27017]: " port; port="${port:-27017}"; fi
+  fi
   case "$port" in ''|*[!0-9]*) echo "  The port must be a number." >&2; return 1 ;; esac
-  hp="$host:$port"
+  case "$host" in *:*) hp="[$host]:$port" ;; *) hp="$host:$port" ;; esac
+  valid_member_address "$hp" || { echo "  Not a host name or IP address: $hp" >&2; return 1; }
   listed="$(discover_members | cut -f1)"
   if printf '%s\n' "$listed" | grep -qxF "$hp"; then
     echo "  Already discovered: $hp is listed by the replica set (see the list above)." >&2; return 0
@@ -2739,7 +2970,7 @@ folder_gate() {
     if [ ! -t 0 ]; then echo "  Pass a folder that is not used yet: --output-dir=<new folder>" >&2; exit 1; fi
     local d; read -e -r -p "  Choose another folder (Enter = stop): " d || exit 1
     [ -n "$d" ] || exit 1
-    OUTPUT_ROOT="${d/#\~/$HOME}"; check_output_dir
+    OUTPUT_ROOT="${d/#\~/$HOME}"; check_output_dir || exit 1
   done
 }
 
@@ -2748,11 +2979,27 @@ self_cmd() {
   if [ "$d" = "$PWD" ]; then echo "./$(basename "$SELF")"; else echo "$SELF"; fi
 }
 output_dir_of_pid() {
-  local cmd dir
   valid_pid "${1:-}" || return 1
-  cmd="$(ps -o command= -p "$1" 2>/dev/null)" || return 1
-  dir="$(printf '%s\n' "$cmd" | sed -n 's/.*--output-dir=\([^ ]*\).*/\1/p' | head -1)"
-  [ -n "$dir" ] && printf '%s\n' "$dir"
+  local pid="$1" me a dir="" key="" self=0 cmd=""; local -a args=()
+  me="$(basename "$SELF")"
+  if [ -r "/proc/$pid/cmdline" ]; then
+    while IFS= read -r -d '' a; do args+=("$a"); done < "/proc/$pid/cmdline"
+    for a in "${args[@]}"; do case "$a" in --output-dir=*) dir="${a#--output-dir=}" ;; esac; done
+  else
+    cmd="$(ps -o command= -p "$pid" 2>/dev/null)" || return 1
+    dir="$(printf '%s\n' "$cmd" | sed -n 's/.* --output-dir=//p' | sed 's/ --[a-z].*$//')"
+    read -r -a args <<< "$cmd"
+  fi
+  for a in "${args[@]}"; do
+    case "$a" in
+      --mode=pair-finalizer)    key=one_time_pair_pid ;;
+      --mode=timeseries-runner) key=ts_pid ;;
+      "$me"|*/"$me")            self=1 ;;
+    esac
+  done
+  [ "$self" = 1 ] && [ -n "$key" ] && [ -n "$dir" ] || return 1
+  [ "$(sed -n "s/^$key=//p" "$dir/.collector_state" 2>/dev/null | tail -1)" = "$pid" ] || return 1
+  printf '%s\n' "$dir"
 }
 attach_menu() {
   local root; root="${OUTPUT_ROOT:-$PWD}"
@@ -2824,8 +3071,9 @@ resolve_password() {
 }
 
 main() {
-  parse_args "$@"
-  setup_tmp
+  parse_args "$@" || exit 1
+  [ "$HELP_SHOWN" = "1" ] && exit 0
+  setup_tmp || exit 1
   [ "${MODE:-}" = "pair-finalizer" ] && trap 'PAIR_STOP=1' INT TERM
   [ "${MODE:-}" = "timeseries-runner" ] && trap 'TS_STOP=1' INT TERM
   if [ -n "$ATTACH_PID" ] && [ -z "$OUTPUT_ROOT" ]; then
@@ -2834,7 +3082,8 @@ main() {
   fi
   OUTPUT_ASK=""
   if [ -z "$OUTPUT_ROOT" ]; then OUTPUT_ASK=1; OUTPUT_ROOT="$PWD"; fi
-  check_output_dir
+  check_output_dir || exit 1
+  [ "$REDACT" = "1" ] && redact_salt >/dev/null
 
   if [ -n "$ATTACH_PID" ]; then attach_menu; exit $?; fi
 
