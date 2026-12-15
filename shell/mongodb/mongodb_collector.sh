@@ -74,7 +74,7 @@ to_seconds() {
   local spec="$1" n unit
   [ -z "$spec" ] && { echo ""; return 0; }
   if [[ "$spec" =~ ^([0-9]+)([smh]?)$ ]]; then
-    n="${BASH_REMATCH[1]}"; unit="${BASH_REMATCH[2]:-s}"
+    n="$(( 10#${BASH_REMATCH[1]} ))"; unit="${BASH_REMATCH[2]:-s}"
     case "$unit" in
       s) echo "$n" ;;
       m) echo $(( n * 60 )) ;;
@@ -267,16 +267,20 @@ build_uri() {
     MDB_URI="$(tr -d '\r\n' < "$CONN_URI_FILE")"; return 0
   fi
   parse_uri "${CONN_HOST:-127.0.0.1}"
-  local host hport port="$CONN_PORT"
-  host="$(hp_host "${URI_HOSTS[0]:-127.0.0.1}")"; hport="$(hp_port "${URI_HOSTS[0]:-}")"
-  if [ -n "$hport" ]; then
-    if [ -n "$port" ] && [ "$port" != "$hport" ]; then
-      echo "mongodb_collector: --host has port $hport but --port is $port; give the port once" >&2; return 1
+  [ ${#URI_HOSTS[@]} -gt 0 ] || URI_HOSTS=(127.0.0.1)
+  local host hport seed h seeds=()
+  host="$(hp_host "${URI_HOSTS[0]}")"
+  for seed in "${URI_HOSTS[@]}"; do
+    hport="$(hp_port_raw "$seed")"
+    case "$hport" in *[!0-9]*)
+      echo "mongodb_collector: --host port must be a number: $seed" >&2; return 1 ;; esac
+    if [ -n "$hport" ] && [ -n "$CONN_PORT" ] && [ "$CONN_PORT" != "$hport" ]; then
+      echo "mongodb_collector: --host has port $hport but --port is $CONN_PORT; give the port once" >&2; return 1
     fi
-    port="$hport"
-  fi
-  port="${port:-27017}"
-  case "$host" in *:*) host="[$host]" ;; esac
+    h="$(hp_host "$seed")"
+    case "$h" in *:*) h="[$h]" ;; esac
+    seeds+=("$h:${hport:-${CONN_PORT:-27017}}")
+  done
   local cred=""
   if [ -n "$CONN_USER" ]; then
     cred="$(urlencode "$CONN_USER")"
@@ -296,7 +300,7 @@ build_uri() {
   if is_atlas_host "$host"; then
     MDB_URI="mongodb+srv://${cred}${host}${q}"
   else
-    MDB_URI="mongodb://${cred}${host}:${port}${q}"
+    MDB_URI="mongodb://${cred}$(IFS=,; echo "${seeds[*]}")${q}"
   fi
 }
 
@@ -577,10 +581,12 @@ hp_host() {
   case "$1" in \[*\]*) local h="${1#\[}"; echo "${h%%\]*}" ;; *:*:*) echo "$1" ;; *) echo "${1%%:*}" ;; esac
 }
 hp_port() {
-  local p=""
-  case "$1" in \[*\]:*) p="${1##*\]:}" ;; \[*|*:*:*) p="" ;; *:*) p="${1##*:}" ;; esac
+  local p; p="$(hp_port_raw "$1")"
   case "$p" in *[!0-9]*) p="" ;; esac
   echo "$p"
+}
+hp_port_raw() {
+  case "$1" in \[*\]:*) echo "${1##*\]:}" ;; \[*|*:*:*) echo "" ;; *:*) echo "${1##*:}" ;; *) echo "" ;; esac
 }
 
 connected_port() {
@@ -1127,8 +1133,9 @@ redact_salt() {
   if [ -z "$s" ]; then
     s="$(od -An -tx1 -N16 /dev/urandom 2>/dev/null | tr -d ' \n')"
     [ -n "$s" ] || s="$(printf '%04x' "$RANDOM" "$RANDOM" "$RANDOM" "$RANDOM" "$RANDOM" "$RANDOM" "$RANDOM" "$RANDOM")"
+    [ -n "${REDACT_SALT_MEM:-}" ] && s="$REDACT_SALT_MEM"
     state_set "redact_salt=$s" >/dev/null 2>&1
-    s="$(state_get redact_salt)"
+    local saved; saved="$(state_get redact_salt)"; [ -n "$saved" ] && s="$saved"
   fi
   printf '%s' "$s"
 }
@@ -1468,7 +1475,7 @@ _pair_finish() {
   local extra
   extra="$(printf 'snap1_at=%s\nsnap2_at=%s\nduration_sec=%s\nrestart_between_snaps=%s' \
            "$snap1_at" "$snap2_at" "$elapsed" "$restart")"
-  write_manifest "$d/manifest.json" "pair" "$artifacts" "$warnings" "$extra"
+  write_manifest "$d/manifest.json" "pair" "$artifacts" "$warnings" "$extra" || return 1
   rm -f "$d/meta" "$d/target" "$d/.uri"
   local path; path="$(make_bundle "mongodb_collector_pair_$(sanitize_tag "${host:-$HOSTNAME_S}")_${ts}.tar.gz" "$d")" || return 1
   echo "${C_GREEN}pair bundle:${C_RESET} $path" >&2
@@ -1540,7 +1547,7 @@ run_security() {
   local ts; ts="$(timestamp)"
   local work="$MDB_TMP/security"; mkdir -p "$work"
   echo "${C_DIM}  running security audit...${C_RESET}" >&2
-  produce_security > "$work/security.json"
+  produce_security > "$work/security.json"; local prc=$?
   local tag; tag="$(sanitize_tag "$HOSTNAME_S")"
   local path
   if ! write_manifest "$work/manifest.json" "security" "security.json" \
@@ -1549,6 +1556,7 @@ run_security() {
   fi
   echo "${C_GREEN}  bundle:${C_RESET} $path" >&2
   echo "$path"
+  [ "$prc" -eq 124 ] && { echo "${C_YELLOW}  ! the audit timed out; the bundle records the timeout, not results${C_RESET}" >&2; return 1; }
   return 0
 }
 
@@ -1556,7 +1564,7 @@ run_schema() {
   local ts; ts="$(timestamp)"
   local work="$MDB_TMP/schema"; mkdir -p "$work"
   echo "${C_DIM}  running schema audit (may take a while on large deployments)...${C_RESET}" >&2
-  produce_schema > "$work/schema.json"
+  produce_schema > "$work/schema.json"; local prc=$?
   local tag; tag="$(sanitize_tag "$HOSTNAME_S")"
   local path
   if ! write_manifest "$work/manifest.json" "schema" "schema.json" \
@@ -1565,6 +1573,7 @@ run_schema() {
   fi
   echo "${C_GREEN}  bundle:${C_RESET} $path" >&2
   echo "$path"
+  [ "$prc" -eq 124 ] && { echo "${C_YELLOW}  ! the audit timed out; the bundle records the timeout, not results${C_RESET}" >&2; return 1; }
   return 0
 }
 
@@ -2569,7 +2578,8 @@ bundle_oneshot_members() {
     w="$(mktemp -d "$MDB_TMP/oneshot.XXXXXX")" || continue
     cp "$m"/*.json "$w/"
     write_manifest "$w/manifest.json" "oneshot" "$(artifacts_csv "$w")" \
-      "all_members:OS/host metrics not collected — run the collector on each host for those"
+      "all_members:OS/host metrics not collected — run the collector on each host for those" || {
+      echo "${C_YELLOW}  ! bundle not written for $HOSTNAME_S${C_RESET}" >&2; continue; }
     path="$(make_bundle "mongodb_collector_oneshot_$(sanitize_tag "$HOSTNAME_S")_${ts}.tar.gz" "$w")" && echo "$path"
   done
   HOSTNAME_S="$s_host"; SERVER_VERSION="$s_ver"; TOPOLOGY="$s_topo"; STORAGE_ENGINE="$s_store"; FCV="$s_fcv"
@@ -2595,8 +2605,13 @@ drain_input() {
 menu_audit() {
   local tag="$1" d f; d="$(session_dir)"; mkdir -p "$d"; f="$d/$tag.json"
   busy_begin "running the $tag audit on the cluster"
+  local prc
   if [ "$tag" = security ]; then produce_security > "$f.tmp"; else produce_schema > "$f.tmp"; fi
+  prc=$?
   busy_end
+  if [ "$prc" -eq 124 ]; then
+    rm -f "$f.tmp"; echo "${C_YELLOW}  the $tag audit timed out (--js-timeout); nothing saved${C_RESET}" >&2; return 1
+  fi
   if [ -s "$f.tmp" ]; then
     mv "$f.tmp" "$f"; state_set "last_$tag=$(now_short)"
     echo "${C_GREEN}  saved:${C_RESET} $f (goes into the bundle at [8])" >&2
@@ -2784,7 +2799,7 @@ bundle_session() {
   local w mode ts tag path; w="$(mktemp -d "$MDB_TMP/session.XXXXXX")" || return 1
   add_session_to_dir "$w" "$src" "$@"
   case " $* " in *" one-time "*) mode=oneshot ;; *" schema "*) mode=schema ;; *) mode=security ;; esac
-  write_manifest "$w/manifest.json" "$mode" "$(artifacts_csv "$w")" ""
+  write_manifest "$w/manifest.json" "$mode" "$(artifacts_csv "$w")" "" || return 1
   ts="$(timestamp)"; tag="$(sanitize_tag "$HOSTNAME_S")"
   path="$(make_bundle "mongodb_collector_${mode}_${tag}_${ts}.tar.gz" "$w")" || return 1
   echo "$path"
@@ -3083,7 +3098,6 @@ main() {
   OUTPUT_ASK=""
   if [ -z "$OUTPUT_ROOT" ]; then OUTPUT_ASK=1; OUTPUT_ROOT="$PWD"; fi
   check_output_dir || exit 1
-  [ "$REDACT" = "1" ] && redact_salt >/dev/null
 
   if [ -n "$ATTACH_PID" ]; then attach_menu; exit $?; fi
 
@@ -3099,6 +3113,7 @@ main() {
   fi
 
   case "${MODE:-}" in timeseries-runner|pair-finalizer) ;; *) folder_gate ;; esac
+  if [ "$REDACT" = "1" ]; then REDACT_SALT_MEM="$(redact_salt)"; export REDACT_SALT_MEM; fi
   resolve_password
   build_uri || exit 1
   [ "${MODE:-}" = "timeseries-runner" ] && [ -n "$CONN_URI_FILE" ] && rm -f "$CONN_URI_FILE"
