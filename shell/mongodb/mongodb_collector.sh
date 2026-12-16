@@ -1440,6 +1440,10 @@ run_pair() {
   print_ship_list "Snapshot 2 at about $pends writes $what to ship:" "$root" "$exp"
 }
 
+iso_epoch() {
+  [[ "$1" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$ ]] || return 1
+  date -u -d "$1" +%s 2>/dev/null || date -u -j -f '%Y-%m-%dT%H:%M:%SZ' "$1" +%s 2>/dev/null; }
+
 _pair_finish() {
   local d="$1" seed="$2" elapsed="$3" snap1_at="$4" ts="$5" scope="$6"
   local host="" target="" tries=0 max=10 warnings="" h1 h2
@@ -1476,13 +1480,13 @@ _pair_finish() {
   extra="$(printf 'snap1_at=%s\nsnap2_at=%s\nduration_sec=%s\nrestart_between_snaps=%s' \
            "$snap1_at" "$snap2_at" "$elapsed" "$restart")"
   write_manifest "$d/manifest.json" "pair" "$artifacts" "$warnings" "$extra" || return 2
-  local hold="$d.hold" x path; rm -rf "$hold"; mkdir -p "$hold" || return 2
-  for x in meta target .uri; do [ -e "$d/$x" ] && mv "$d/$x" "$hold/"; done
-  if ! path="$(make_bundle "mongodb_collector_pair_$(sanitize_tag "${host:-$HOSTNAME_S}")_${ts}.tar.gz" "$d")"; then
-    for x in meta target .uri; do [ -e "$hold/$x" ] && mv "$hold/$x" "$d/"; done
-    rm -rf "$hold"; return 2
+  local pack="$d.pack" path; rm -rf "$pack"
+  cp -Rp "$d" "$pack" || { rm -rf "$pack"; return 2; }
+  rm -f "$pack/meta" "$pack/target" "$pack/.uri"
+  if ! path="$(make_bundle "mongodb_collector_pair_$(sanitize_tag "${host:-$HOSTNAME_S}")_${ts}.tar.gz" "$pack")"; then
+    rm -rf "$pack"; return 2
   fi
-  rm -rf "$hold"
+  rm -rf "$pack"
   echo "${C_GREEN}pair bundle:${C_RESET} $path" >&2
   echo "$path"
 }
@@ -1501,6 +1505,10 @@ pair_finalizer_main() {
     elapsed=$(( SECONDS - start ))
   done
   trap - INT TERM
+  if [ "$du" -eq 0 ] && [ -n "$snap1_at" ]; then
+    local t1; t1="$(iso_epoch "$snap1_at")"
+    [ -n "$t1" ] && [ "$(( $(date +%s) - t1 ))" -gt 0 ] && elapsed=$(( $(date +%s) - t1 ))
+  fi
 
   local seed="$MDB_URI" scope d path paths=""
   scope="$(cat "$wd/scope" 2>/dev/null)"
@@ -2764,6 +2772,7 @@ menu_finalize() {
     print_ship_list "${C_GREEN}Ready to share:${C_RESET}" "$root" "$path"
   fi
   [ -n "$items" ] && echo "  (includes: $items$( [ -n "$bundle" ] && echo " + time-series"))" >&2
+  [ "$ot_failed" -eq 0 ] || return 1
   FINALIZED=1
 }
 
