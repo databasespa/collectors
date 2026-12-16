@@ -226,7 +226,8 @@ collector_pid() {
     cmd="$(ps -ww -o command= -p "$pid" 2>/dev/null)" || cmd=""
   fi
   [ -z "$cmd" ] || [[ "$cmd" == *"$(basename "$SCRIPT_PATH")"* ]] \
-    || [[ "$cmd" == *"${MC_KIND}_collector"* ]]
+    || [[ "$cmd" == *"${MC_KIND}_collector"* ]] \
+    || { [ "${2:-}" = any ] && [[ "$cmd" == *mysql_collector* || "$cmd" == *mariadb_collector* ]]; }
 }
 
 acquire_pidfile() {
@@ -845,6 +846,8 @@ parse_args() {
       return 1
     fi
   fi
+  # shellcheck disable=SC2088
+  case "${CONN_DEFAULTS_FILE:-}" in "~/"*) CONN_DEFAULTS_FILE="$HOME/${CONN_DEFAULTS_FILE#"~/"}" ;; esac
   if [ -n "${CONN_DEFAULTS_FILE:-}" ] && { [ ! -f "$CONN_DEFAULTS_FILE" ] || [ ! -r "$CONN_DEFAULTS_FILE" ]; }; then
     echo "parse_args: --defaults-file not found or not readable: $CONN_DEFAULTS_FILE" >&2
     return 1
@@ -2911,6 +2914,8 @@ _package_dead_ts_samples() {
        && finalize_innodb_events "$dir" "$dir/mysql_innodb_engine_time_series_${suffix}.json" 2>/dev/null \
        && [ -f "$dir/mysql_innodb_engine_time_series_${suffix}.json" ]; then
       files+=("mysql_innodb_engine_time_series_${suffix}.json")
+    elif [ -f "$dir/mysql_innodb_engine_time_series_${suffix}.json" ]; then
+      files+=("mysql_innodb_engine_time_series_${suffix}.json")
     fi
     if write_manifest_json "$dir/manifest.json" "timeseries" 2>/dev/null && [ -f "$dir/manifest.json" ]; then
       files+=("manifest.json")
@@ -2918,6 +2923,7 @@ _package_dead_ts_samples() {
       rm -f "$dir/manifest.json"
       printf '\n  %s✗ manifest.json could not be written%s — samples kept in %s for the next run\n\n' \
         "$C_RED" "$C_RESET" "$dir" >&2
+      FINALIZE_LAST_PENDING="$dir"
       continue
     fi
     bundle="$dir/mysql_collector_time_series_${suffix}.tar.gz"
@@ -3084,6 +3090,7 @@ _finalize_one_source() {
 
   local had_work=0
   local emit_summary="${EMIT_FINALIZE_SUMMARY:-1}"
+  FINALIZE_LAST_PENDING=""
 
   if [ "$quiet" != "quiet" ] && [ "${QUIET_SEC_PROMPT:-0}" != "1" ] \
      && [ "${MC_RUN_FINALIZE_PROMPTS:-1}" != "0" ] \
@@ -3121,11 +3128,12 @@ _finalize_one_source() {
 
   _package_dead_ts_samples "$dir" && had_work=1
 
-  local session_bundle=""
-  session_bundle="$(bundle_session_artifacts "$dir")"
+  local session_bundle="" sb_rc=0
+  session_bundle="$(bundle_session_artifacts "$dir")" || sb_rc=$?
   [ -n "$session_bundle" ] && had_work=1
+  [ "$sb_rc" = 3 ] && FINALIZE_LAST_PENDING="$dir"
 
-  if [ -z "$session_bundle" ]; then
+  if [ -z "$session_bundle" ] && [ "$sb_rc" != 3 ]; then
     local pb
     for pb in "$dir"/mysql_collector_pair_*.tar.gz; do
       [ -f "$pb" ] || continue
@@ -3153,7 +3161,7 @@ _finalize_one_source() {
 
   if [ "$emit_summary" = "1" ]; then
     if [ "$had_work" = "1" ] || [ -n "$final_bundle" ]; then
-      printf '\n  %s✓ Collector ended.%s\n' "$C_GREEN" "$C_RESET" >&2
+      [ -n "${FINALIZE_LAST_PENDING:-}" ] || printf '\n  %s✓ Collector ended.%s\n' "$C_GREEN" "$C_RESET" >&2
       local -a ship=()
       if [ -n "$final_bundle" ] && [ -f "$final_bundle" ]; then
         ship+=("$final_bundle")
@@ -3167,7 +3175,7 @@ _finalize_one_source() {
         printf 'Upload this bundle for analysis: %s\n' "$b"
       done
       echo >&2
-    elif [ "$quiet" != "quiet" ]; then
+    elif [ "$quiet" != "quiet" ] && [ -z "${FINALIZE_LAST_PENDING:-}" ]; then
       local _last_bundle=""
       _last_bundle="$(state_get last_bundle 2>/dev/null || true)"
       if [ -z "$_last_bundle" ] || [ ! -f "$_last_bundle" ]; then
@@ -3185,6 +3193,9 @@ _finalize_one_source() {
         printf '\n  %s(nothing to finalize)%s\n' "$C_DIM" "$C_RESET" >&2
       fi
     fi
+    [ -z "${FINALIZE_LAST_PENDING:-}" ] || \
+      printf '\n  %s✗ Not finished:%s collected files in %s are not in a bundle yet (manifest.json could not be written).\n    They are kept; pick [8] again once the cause is fixed.\n\n' \
+        "$C_RED" "$C_RESET" "$FINALIZE_LAST_PENDING" >&2
   fi
 }
 
@@ -3296,11 +3307,12 @@ _finalize_multi_source() {
       ;;
   esac
 
-  local -a all_bundles=()
+  local -a all_bundles=() pending=()
   local s
   for s in "${chosen[@]}"; do
     EMIT_FINALIZE_SUMMARY=0 QUIET_SEC_PROMPT=1 \
       _finalize_one_source "$s" "$quiet"
+    [ -n "${FINALIZE_LAST_PENDING:-}" ] && pending+=("$FINALIZE_LAST_PENDING")
     if [ -n "$FINALIZE_LAST_BUNDLE" ] && [ -f "$FINALIZE_LAST_BUNDLE" ]; then
       all_bundles+=("$FINALIZE_LAST_BUNDLE")
     else
@@ -3310,16 +3322,21 @@ _finalize_multi_source() {
   done
 
   if [ "${#all_bundles[@]}" -gt 0 ]; then
-    printf '\n  %s✓ Collector ended.%s\n' "$C_GREEN" "$C_RESET" >&2
+    [ "${#pending[@]}" -gt 0 ] || printf '\n  %s✓ Collector ended.%s\n' "$C_GREEN" "$C_RESET" >&2
     local b
     for b in "${all_bundles[@]}"; do
       _print_bundle_summary "$b"
       printf 'Upload this bundle for analysis: %s\n' "$b"
     done
     echo >&2
-  else
+  elif [ "${#pending[@]}" -eq 0 ]; then
     printf '\n  %s(nothing to finalize)%s\n' "$C_DIM" "$C_RESET" >&2
   fi
+  local pd
+  for pd in ${pending[@]+"${pending[@]}"}; do
+    printf '\n  %s✗ Not finished:%s collected files in %s are not in a bundle yet (manifest.json could not be written).\n    They are kept; pick [8] again once the cause is fixed.\n' \
+      "$C_RED" "$C_RESET" "$pd" >&2
+  done
 }
 
 merge_session_and_ts_bundles() {
@@ -3401,18 +3418,27 @@ bundle_session_artifacts() {
   [ -z "$_session_id" ] && _session_id="$(timestamp)"
   _host_tag="$(state_get host_used)"
   [ -z "$_host_tag" ] && _host_tag="${HOSTNAME_FILE:-mysql}"
-  local _prior_innodb
-  for _prior_innodb in "$dir"/mysql_innodb_engine_*.json; do
-    [ -f "$_prior_innodb" ] || continue
-    case "$_prior_innodb" in *time_series*) continue ;; esac
-    rm -f "$_prior_innodb"
-  done
-  finalize_innodb_events "$dir" "$dir/mysql_innodb_engine_${_host_tag}_${_session_id}.json" 2>/dev/null || true
+  local _prior_innodb _kept_innodb=""
+  if [ ! -f "$dir/.innodb_events_work.ndjson" ]; then
+    for _prior_innodb in "$dir"/mysql_innodb_engine_*.json; do
+      [ -f "$_prior_innodb" ] || continue
+      case "$_prior_innodb" in *time_series*) continue ;; esac
+      _kept_innodb=1
+    done
+  fi
+  if [ -z "$_kept_innodb" ]; then
+    for _prior_innodb in "$dir"/mysql_innodb_engine_*.json; do
+      [ -f "$_prior_innodb" ] || continue
+      case "$_prior_innodb" in *time_series*) continue ;; esac
+      rm -f "$_prior_innodb"
+    done
+    finalize_innodb_events "$dir" "$dir/mysql_innodb_engine_${_host_tag}_${_session_id}.json" 2>/dev/null || true
+  fi
   if ! write_manifest_json "$dir/manifest.json" "oneshot" 2>/dev/null; then
     rm -f "$dir/manifest.json"
     printf '\n  %s✗ manifest.json could not be written%s — bundle not written, loose files kept in %s\n\n' \
       "$C_RED" "$C_RESET" "$dir" >&2
-    return 0
+    return 3
   fi
 
   local -a files=()
@@ -3881,7 +3907,7 @@ sweep_stale_cred_dirs() {
     [ -d "$d" ] && [ -O "$d" ] && [ -f "$d/owner.pid" ] || continue
     owner=$(cat "$d/owner.pid" 2>/dev/null) || continue
     case "$owner" in '' | *[!0-9]*) continue ;; esac
-    collector_pid "$owner" && continue
+    collector_pid "$owner" any && continue
     rm -rf "$d"
   done
 }
@@ -3889,6 +3915,7 @@ sweep_stale_cred_dirs() {
 sweep_stale_pair_auth() {
   local d="${1%/}" pp p
   [ -n "$d" ] && [ -f "$d/auth.cnf" ] || return 0
+  [ -n "${CONN_DEFAULTS_FILE:-}" ] && [ "$CONN_DEFAULTS_FILE" -ef "$d/auth.cnf" ] && return 0
   for pp in "$d"/mysql_collector_pair_*.pid; do
     [ -f "$pp" ] || continue
     p="$(cat "$pp" 2>/dev/null || true)"
@@ -6066,6 +6093,7 @@ abort_collector() {
   fi
 
   _ABORT_BUNDLES=()
+  _ABORT_PENDING=()
   _abort_finalize_all() {
     local d b
     while IFS= read -r d; do
@@ -6074,6 +6102,7 @@ abort_collector() {
       FINALIZE_LAST_BUNDLE=""; FINALIZE_LAST_SESSION_BUNDLE=""; FINALIZE_LAST_TS_BUNDLE=""
       EMIT_FINALIZE_SUMMARY=0 QUIET_SEC_PROMPT=1 MC_RUN_FINALIZE_PROMPTS=0 \
         _finalize_one_source "$d" quiet || true
+      [ -n "${FINALIZE_LAST_PENDING:-}" ] && _ABORT_PENDING+=("$FINALIZE_LAST_PENDING")
       if [ -n "${FINALIZE_LAST_BUNDLE:-}" ] && [ -f "$FINALIZE_LAST_BUNDLE" ]; then
         _ABORT_BUNDLES+=("$FINALIZE_LAST_BUNDLE")
       else
@@ -6096,9 +6125,15 @@ abort_collector() {
   {
     if [ "${#_ABORT_BUNDLES[@]}" -gt 0 ]; then
       printf '\n  %s✓ Collector aborted — partial bundle saved%s\n' "$C_GREEN" "$C_RESET"
+    elif [ "${#_ABORT_PENDING[@]}" -gt 0 ]; then
+      printf '\n  %s✗ Collector aborted — collected files not bundled (manifest.json could not be written)%s\n' "$C_RED" "$C_RESET"
     else
       printf '\n  %s✓ Collector aborted — nothing had been collected, so no bundle%s\n' "$C_GREEN" "$C_RESET"
     fi
+    local _ap
+    for _ap in ${_ABORT_PENDING[@]+"${_ABORT_PENDING[@]}"}; do
+      printf '  kept in %s — run the collector there and pick [8] to bundle them\n' "$_ap"
+    done
     printf '\n'
   } >&2
 
