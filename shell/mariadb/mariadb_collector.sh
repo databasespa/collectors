@@ -210,16 +210,54 @@ parse_ignore_users() {
   done
 }
 
+collector_pid() {
+  local pid="${1:-}" uid cmd=""
+  [[ "$pid" =~ ^[0-9]+$ ]] && [ "$pid" -gt 1 ] || return 1
+  kill -0 "$pid" 2>/dev/null || return 1
+  uid="$(ps -o uid= -p "$pid" 2>/dev/null | tr -d ' ')" || uid=""
+  [ -z "$uid" ] || [ "$uid" = "$EUID" ] || return 1
+  if [ -r "/proc/$pid/cmdline" ]; then
+    cmd="$(tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null)" || cmd=""
+  else
+    cmd="$(ps -ww -o command= -p "$pid" 2>/dev/null)" || cmd=""
+  fi
+  [ -z "$cmd" ] || [[ "$cmd" == *"$(basename "$SCRIPT_PATH")"* ]] \
+    || [[ "$cmd" == *"${MC_KIND}_collector"* ]]
+}
+
 acquire_pidfile() {
   local pidfile="$1"
   local dir
   dir="$(dirname "$pidfile")"
   mkdir -p "$dir"
+  local lock="$dir/.${MC_KIND}_collector_pidfile.lock" waited=0
+  until mkdir "$lock" 2>/dev/null; do
+    if [ -n "$(find "$lock" -maxdepth 0 -mmin +1 2>/dev/null)" ]; then
+      rmdir "$lock" 2>/dev/null || true
+      continue
+    fi
+    waited=$((waited + 1))
+    if [ "$waited" -ge 100 ]; then
+      echo "${MC_KIND}_collector: another run is starting in $dir; try again" >&2
+      return 1
+    fi
+    sleep 0.05
+  done
+  if ! _acquire_pidfile_locked "$pidfile" "$dir"; then
+    rmdir "$lock" 2>/dev/null || true
+    return 1
+  fi
+  rmdir "$lock" 2>/dev/null || true
+  return 0
+}
+
+_acquire_pidfile_locked() {
+  local pidfile="$1" dir="$2"
 
   if [ -f "$pidfile" ]; then
     local existing
     existing="$(cat "$pidfile" 2>/dev/null || true)"
-    if [ -n "$existing" ] && kill -0 "$existing" 2>/dev/null; then
+    if [ -n "$existing" ] && collector_pid "$existing"; then
       echo "mariadb_collector: another run is already running (pid $existing)" >&2
       return 1
     fi
@@ -236,7 +274,7 @@ acquire_pidfile() {
     [ -f "$f" ] || continue
     [ "$f" = "$pidfile" ] && continue
     other_pid="$(cat "$f" 2>/dev/null || true)"
-    if [ -n "$other_pid" ] && kill -0 "$other_pid" 2>/dev/null; then
+    if [ -n "$other_pid" ] && collector_pid "$other_pid"; then
       echo "mariadb_collector: another run is already running (pid $other_pid)" >&2
       return 1
     fi
@@ -2544,7 +2582,7 @@ pair_finalize_now() {
   pid="$(state_get one_time_pair_pid)"
   pidfile="$(state_get one_time_pair_pidfile)"
 
-  if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
+  if [ -n "$pid" ] && collector_pid "$pid"; then
     printf '  %s→ signalling bg finalizer (pid %d) to take snap 2 now...%s\n' \
       "$C_DIM" "$pid" "$C_RESET" >&2
     kill -TERM "$pid" 2>/dev/null || true
@@ -3025,7 +3063,7 @@ _finalize_one_source() {
     [ -f "$pid_path" ] || continue
     local _candidate
     _candidate=$(cat "$pid_path" 2>/dev/null || true)
-    if [ -n "$_candidate" ] && kill -0 "$_candidate" 2>/dev/null; then
+    if [ -n "$_candidate" ] && collector_pid "$_candidate"; then
       live_pid="$_candidate"
       break
     fi
@@ -3777,13 +3815,27 @@ sweep_stale_cred_dirs() {
     [ -d "$d" ] && [ -O "$d" ] && [ -f "$d/owner.pid" ] || continue
     owner=$(cat "$d/owner.pid" 2>/dev/null) || continue
     case "$owner" in '' | *[!0-9]*) continue ;; esac
-    kill -0 "$owner" 2>/dev/null && continue
+    collector_pid "$owner" && continue
     rm -rf "$d"
   done
 }
 
+sweep_stale_pair_auth() {
+  local d="${1%/}" pp p
+  [ -n "$d" ] && [ -f "$d/auth.cnf" ] || return 0
+  for pp in "$d"/mysql_collector_pair_*.pid; do
+    [ -f "$pp" ] || continue
+    p="$(cat "$pp" 2>/dev/null || true)"
+    if [ -n "$p" ] && collector_pid "$p"; then return 0; fi
+  done
+  [ -n "$(find "$d/auth.cnf" -mmin +2 2>/dev/null)" ] || return 0
+  rm -f "$d/auth.cnf" 2>/dev/null || true
+  return 0
+}
+
 kill_sampler_hard() {
   local pid="$1" cred_dir
+  collector_pid "$pid" || return 0
   cred_dir=$(ps -o args= -p "$pid" 2>/dev/null \
     | sed -n 's#.*--defaults-file=\([^ ]*/mysql_collector_child\.[^/ ]*\)/\.my\.cnf.*#\1#p') \
     || cred_dir=""
@@ -4069,7 +4121,7 @@ offer_attach_to_previous() {
         ;;
       e | E)
         printf '\n  %s→ stopping sampler%s  pid %s\n' "$C_YELLOW" "$C_RESET" "$ST_PID" >&2
-        kill -TERM "$ST_PID" 2>/dev/null || true
+        collector_pid "$ST_PID" && kill -TERM "$ST_PID" 2>/dev/null || true
         local i
         for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do
           kill -0 "$ST_PID" 2>/dev/null || break
@@ -4546,6 +4598,7 @@ apply_source_subdir() {
   [ "$_root_new" = 1 ] && SESSION_CREATED_ROOTS="${SESSION_CREATED_ROOTS}$(cd "$OUTPUT_ROOT" && pwd)"$'\n'
   _invalidate_sources_cache
   _remember_source_dir "$OUTPUT_DIR"
+  sweep_stale_pair_auth "$OUTPUT_DIR"
   printf '  %s✓%s source subdir: %s\n' "$C_DIM" "$C_RESET" "$OUTPUT_DIR" >&2
 }
 
@@ -4557,6 +4610,7 @@ MENU_HINTS=()
 
 populate_menu_metadata() {
   scan_output_dir
+  sweep_stale_pair_auth "${OUTPUT_DIR:-}"
 
   state_init "${OUTPUT_DIR:-$PWD}" 2>/dev/null || true
   local one_done="${STATE_ONE_TIME_COMPLETED_AT:-}"
@@ -5155,7 +5209,7 @@ ask_about_active_run() {
       ;;
     s | S)
       printf '\n  %s→ stopping sampler%s  pid %s\n' "$C_YELLOW" "$C_RESET" "$ACTIVE_PID" >&2
-      kill -TERM "$ACTIVE_PID" 2>/dev/null || true
+      collector_pid "$ACTIVE_PID" && kill -TERM "$ACTIVE_PID" 2>/dev/null || true
       local i
       for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do
         kill -0 "$ACTIVE_PID" 2>/dev/null || break
@@ -5612,7 +5666,7 @@ handle_oneshot_action() {
       restart)
         printf '  %skilling bg scheduler + discarding snap 1...%s\n' \
           "$C_DIM" "$C_RESET" >&2
-        kill -KILL "$pair_pid" 2>/dev/null || true
+        collector_pid "$pair_pid" && kill -KILL "$pair_pid" 2>/dev/null || true
         local _w
         for _w in 1 2 3 4 5; do kill -0 "$pair_pid" 2>/dev/null || break; sleep 1; done
         rm -rf "$out_dir/snap1" "$out_dir/snap2" "$out_dir/auth.cnf"
@@ -5893,7 +5947,7 @@ abort_collector() {
     for pp in "$d"/mysql_collector_time_series_*.pid; do
       [ -f "$pp" ] || continue
       cand=$(cat "$pp" 2>/dev/null || true)
-      if [ -n "$cand" ] && kill -0 "$cand" 2>/dev/null; then
+      if [ -n "$cand" ] && collector_pid "$cand"; then
         printf '  %s→ SIGTERM ts sampler pid %s%s\n' "$C_DIM" "$cand" "$C_RESET" >&2
         kill -TERM "$cand" 2>/dev/null || true
         killed_any=1
@@ -5902,7 +5956,7 @@ abort_collector() {
     for pp in "$d"/mysql_collector_pair_*.pid; do
       [ -f "$pp" ] || continue
       cand=$(cat "$pp" 2>/dev/null || true)
-      if [ -n "$cand" ] && kill -0 "$cand" 2>/dev/null; then
+      if [ -n "$cand" ] && collector_pid "$cand"; then
         printf '  %s→ SIGKILL pair finalizer pid %s (no surprise bundle)%s\n' "$C_DIM" "$cand" "$C_RESET" >&2
         kill -KILL "$cand" 2>/dev/null || true
         rm -f "$d/auth.cnf" 2>/dev/null || true
@@ -6837,7 +6891,7 @@ interactive_menu() {
           esac
 
           if [ -n "$target_pid" ]; then
-            if kill -0 "$target_pid" 2>/dev/null; then
+            if collector_pid "$target_pid"; then
               printf '\n  %s→ stopping sampler%s  pid %s\n' "$C_YELLOW" "$C_RESET" "$target_pid" >&2
               kill -TERM "$target_pid" 2>/dev/null || true
               local i
