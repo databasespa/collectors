@@ -3145,6 +3145,7 @@ _finalize_one_source() {
 
   local ts_bundle="" tb
   for tb in "$dir"/mysql_collector_time_series_*.tar.gz; do
+    [ "$sb_rc" != 3 ] || break
     [ -f "$tb" ] || continue
     if [ -z "$ts_bundle" ] || [ "$tb" -nt "$ts_bundle" ]; then
       ts_bundle="$tb"
@@ -6132,7 +6133,7 @@ abort_collector() {
     fi
     local _ap
     for _ap in ${_ABORT_PENDING[@]+"${_ABORT_PENDING[@]}"}; do
-      printf '  kept in %s — run the collector there and pick [8] to bundle them\n' "$_ap"
+      printf '  kept in %s — to bundle them, run:\n      %s --attach=%s\n    and pick [8]\n' "$_ap" "$SCRIPT_PATH" "$(cd "$_ap" 2>/dev/null && pwd || echo "$_ap")"
     done
     printf '\n'
   } >&2
