@@ -1572,14 +1572,16 @@ run_security() {
   echo "${C_DIM}  running security audit...${C_RESET}" >&2
   produce_security > "$work/security.json"; local prc=$?
   local tag; tag="$(sanitize_tag "$HOSTNAME_S")"
-  local path
-  if ! write_manifest "$work/manifest.json" "security" "security.json" \
+  local path warn=""
+  [ "$prc" -eq 124 ] && warn="audit_timed_out:the security audit hit --js-timeout — security.json records the timeout, not results"
+  if ! write_manifest "$work/manifest.json" "security" "security.json" "$warn" \
      || ! path="$(make_bundle "mongodb_collector_security_${tag}_${ts}.tar.gz" "$work")"; then
     echo "${C_YELLOW}  ! bundle not written${C_RESET}" >&2; return 1
   fi
   echo "${C_GREEN}  bundle:${C_RESET} $path" >&2
   echo "$path"
-  [ "$prc" -eq 124 ] && { echo "${C_YELLOW}  ! the audit timed out; the bundle records the timeout, not results${C_RESET}" >&2; return 1; }
+  [ "$prc" -eq 124 ] && { echo "${C_YELLOW}  ! the security audit timed out after ${JS_TIMEOUT}s; the bundle records the timeout, not results.${C_RESET}" >&2
+    echo "    Run it again with a longer limit, e.g. --mode=security --js-timeout=$(( JS_TIMEOUT * 3 ))" >&2; return 1; }
   return 0
 }
 
@@ -1589,14 +1591,16 @@ run_schema() {
   echo "${C_DIM}  running schema audit (may take a while on large deployments)...${C_RESET}" >&2
   produce_schema > "$work/schema.json"; local prc=$?
   local tag; tag="$(sanitize_tag "$HOSTNAME_S")"
-  local path
-  if ! write_manifest "$work/manifest.json" "schema" "schema.json" \
+  local path warn=""
+  [ "$prc" -eq 124 ] && warn="audit_timed_out:the schema audit hit --js-timeout — schema.json records the timeout, not results"
+  if ! write_manifest "$work/manifest.json" "schema" "schema.json" "$warn" \
      || ! path="$(make_bundle "mongodb_collector_schema_${tag}_${ts}.tar.gz" "$work")"; then
     echo "${C_YELLOW}  ! bundle not written${C_RESET}" >&2; return 1
   fi
   echo "${C_GREEN}  bundle:${C_RESET} $path" >&2
   echo "$path"
-  [ "$prc" -eq 124 ] && { echo "${C_YELLOW}  ! the audit timed out; the bundle records the timeout, not results${C_RESET}" >&2; return 1; }
+  [ "$prc" -eq 124 ] && { echo "${C_YELLOW}  ! the schema audit timed out after ${JS_TIMEOUT}s; the bundle records the timeout, not results.${C_RESET}" >&2
+    echo "    Run it again with a longer limit, e.g. --mode=schema --js-timeout=$(( JS_TIMEOUT * 3 ))" >&2; return 1; }
   return 0
 }
 
@@ -2637,7 +2641,8 @@ menu_audit() {
   prc=$?
   busy_end
   if [ "$prc" -eq 124 ]; then
-    rm -f "$f.tmp"; echo "${C_YELLOW}  the $tag audit timed out (--js-timeout); nothing saved${C_RESET}" >&2; return 1
+    rm -f "$f.tmp"; echo "${C_YELLOW}  the $tag audit timed out after ${JS_TIMEOUT}s; nothing saved${C_RESET}" >&2
+    echo "  Run it again with a longer limit: start the collector with --js-timeout=$(( JS_TIMEOUT * 3 )) and choose the $tag audit." >&2; return 1
   fi
   if [ -s "$f.tmp" ]; then
     mv "$f.tmp" "$f"; state_set "last_$tag=$(now_short)"
