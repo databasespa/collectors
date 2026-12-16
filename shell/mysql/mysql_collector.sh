@@ -2840,16 +2840,16 @@ print_reattach_hint() {
   local root="${OUTPUT_ROOT:-$out_dir}"
   {
     printf '  %sTo return to this session later:%s\n\n' "$C_BOLD" "$C_RESET"
-    printf '      %scd %s%s\n' "$C_GREEN" "$root" "$C_RESET"
-    printf '      %s%s%s\n\n'  "$C_GREEN" "$SCRIPT_PATH" "$C_RESET"
+    printf '      %scd %q%s\n' "$C_GREEN" "$root" "$C_RESET"
+    printf '      %s%q%s\n\n'  "$C_GREEN" "$SCRIPT_PATH" "$C_RESET"
     if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
       printf '  %sShortcut — skip the chooser and jump straight to the%s\n' "$C_DIM" "$C_RESET"
       printf '  %spassword prompt for this sampler:%s\n\n' "$C_DIM" "$C_RESET"
-      printf '      %s%s --attach=%s%s\n\n' "$C_GREEN" "$SCRIPT_PATH" "$pid" "$C_RESET"
+      printf '      %s%q --attach=%s%s\n\n' "$C_GREEN" "$SCRIPT_PATH" "$pid" "$C_RESET"
     else
       printf '  %sShortcut — skip the chooser and resume this saved%s\n' "$C_DIM" "$C_RESET"
       printf '  %ssession against the same target:%s\n\n' "$C_DIM" "$C_RESET"
-      printf '      %s%s --attach=%s%s\n\n' "$C_GREEN" "$SCRIPT_PATH" "$out_dir" "$C_RESET"
+      printf '      %s%q --attach=%q%s\n\n' "$C_GREEN" "$SCRIPT_PATH" "$out_dir" "$C_RESET"
     fi
   } >&2
 }
@@ -6133,7 +6133,7 @@ abort_collector() {
     fi
     local _ap
     for _ap in ${_ABORT_PENDING[@]+"${_ABORT_PENDING[@]}"}; do
-      printf '  kept in %s — to bundle them, run:\n      %s --attach=%s\n    and pick [8]\n' "$_ap" "$SCRIPT_PATH" "$(cd "$_ap" 2>/dev/null && pwd || echo "$_ap")"
+      printf '  kept in %s — to bundle them, run:\n      %q --attach=%q\n    and pick [8]\n' "$_ap" "$SCRIPT_PATH" "$(cd "$_ap" 2>/dev/null && pwd || echo "$_ap")"
     done
     printf '\n'
   } >&2
