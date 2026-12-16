@@ -93,6 +93,7 @@ parse_interval() {
   local num suffix
   if [[ "$input" =~ ^([0-9]+)([smh]?)$ ]]; then
     num="${BASH_REMATCH[1]}"
+    num="${num#"${num%%[!0]*}"}"; num="${num:-0}"
     suffix="${BASH_REMATCH[2]}"
   else
     echo "parse_interval: invalid input: $input" >&2
@@ -129,6 +130,7 @@ parse_duration() {
   local num suffix
   if [[ "$input" =~ ^([0-9]+)([smh]?)$ ]]; then
     num="${BASH_REMATCH[1]}"
+    num="${num#"${num%%[!0]*}"}"; num="${num:-0}"
     suffix="${BASH_REMATCH[2]}"
   else
     echo "parse_duration: invalid input: $input" >&2
@@ -2272,7 +2274,12 @@ run_oneshot_mode() {
 
   local bundle="$out_dir/mysql_collector_${host_tag}_${ts}.tar.gz"
   local f_manifest="$out_dir/manifest.json"
-  write_manifest_json "$f_manifest" "oneshot" 2>/dev/null || true
+  if ! write_manifest_json "$f_manifest" "oneshot" 2>/dev/null; then
+    rm -f "$f_manifest"
+    printf '\n  %s✗ manifest.json could not be written%s — bundle not written, loose JSONs kept in %s\n\n' \
+      "$C_RED" "$C_RESET" "$out_dir" >&2
+    return 1
+  fi
   local -a tar_inputs=(
     "$(basename "$f_status")"
     "$(basename "$f_vars")"
@@ -2831,6 +2838,11 @@ _package_dead_ts_samples() {
     fi
     if write_manifest_json "$dir/manifest.json" "timeseries" 2>/dev/null && [ -f "$dir/manifest.json" ]; then
       files+=("manifest.json")
+    else
+      rm -f "$dir/manifest.json"
+      printf '\n  %s✗ manifest.json could not be written%s — samples kept in %s for the next run\n\n' \
+        "$C_RED" "$C_RESET" "$dir" >&2
+      continue
     fi
     bundle="$dir/mysql_collector_time_series_${suffix}.tar.gz"
     if COPYFILE_DISABLE=1 tar -czf "$bundle.tmp" -C "$dir" "${files[@]}" 2>/dev/null \
@@ -3199,7 +3211,7 @@ _finalize_multi_source() {
     *)
       if printf '%s' "$pick" | grep -Eq '^[0-9]+$' \
          && [ "$pick" -ge 1 ] && [ "$pick" -le "$n" ]; then
-        chosen=("${subs[$((pick - 1))]}")
+        chosen=("${subs[$((10#$pick - 1))]}")
       else
         printf '  %s(unrecognized — try a number from the list, [a], or [c])%s\n' \
           "$C_YELLOW" "$C_RESET" >&2
@@ -3320,7 +3332,12 @@ bundle_session_artifacts() {
     rm -f "$_prior_innodb"
   done
   finalize_innodb_events "$dir" "$dir/mysql_innodb_engine_${_host_tag}_${_session_id}.json" 2>/dev/null || true
-  write_manifest_json "$dir/manifest.json" "oneshot" 2>/dev/null || true
+  if ! write_manifest_json "$dir/manifest.json" "oneshot" 2>/dev/null; then
+    rm -f "$dir/manifest.json"
+    printf '\n  %s✗ manifest.json could not be written%s — bundle not written, loose files kept in %s\n\n' \
+      "$C_RED" "$C_RESET" "$dir" >&2
+    return 0
+  fi
 
   local -a files=()
   local base
@@ -3433,14 +3450,21 @@ ts_finalize() {
     done < <(_loose_audit_files "$TS_OUTPUT_DIR")
   fi
 
+  local ts_manifest_failed=0
   if [ -n "$TS_OUTPUT_DIR" ]; then
     if write_manifest_json "$TS_OUTPUT_DIR/manifest.json" "timeseries" 2>/dev/null \
        && [ -f "$TS_OUTPUT_DIR/manifest.json" ]; then
       TS_FILES_FOR_TAR+=("manifest.json")
+    else
+      rm -f "$TS_OUTPUT_DIR/manifest.json"
+      ts_manifest_failed=1
     fi
   fi
 
-  if [ -n "$TS_OUTPUT_DIR" ] && [ -n "$TS_TIMESTAMP" ] && [ "${#TS_FILES_FOR_TAR[@]}" -gt 0 ]; then
+  if [ "$ts_manifest_failed" = 1 ]; then
+    printf '\n  %s✗ manifest.json could not be written%s — bundle not written, loose files kept for the next run\n\n' \
+      "$C_RED" "$C_RESET" >&2
+  elif [ -n "$TS_OUTPUT_DIR" ] && [ -n "$TS_TIMESTAMP" ] && [ "${#TS_FILES_FOR_TAR[@]}" -gt 0 ]; then
     local bundle="$TS_OUTPUT_DIR/mysql_collector_time_series_${TS_HOST_TAG:-mysql}_${TS_TIMESTAMP}.tar.gz"
     if COPYFILE_DISABLE=1 tar -czf "$bundle.tmp" -C "$TS_OUTPUT_DIR" "${TS_FILES_FOR_TAR[@]}" 2>/dev/null \
        && [ -f "$bundle.tmp" ] && mv -f "$bundle.tmp" "$bundle"; then
@@ -5388,6 +5412,7 @@ _parse_pair_duration() {
   local input="$1" num suffix
   if [[ "$input" =~ ^([0-9]+)([smhd]?)$ ]]; then
     num="${BASH_REMATCH[1]}"
+    num="${num#"${num%%[!0]*}"}"; num="${num:-0}"
     suffix="${BASH_REMATCH[2]}"
   else
     return 1
@@ -6169,7 +6194,7 @@ _prompt_int_in_range() {
       *)
         if [[ "$raw" =~ ^[0-9]+$ ]]; then
           if [ "$raw" -ge "$lo" ] && [ "$raw" -le "$hi" ]; then
-            echo "$raw"; return 0
+            echo "$((10#$raw))"; return 0
           fi
           printf '  %s(must be between %s and %s seconds; got %s)%s\n' "$C_YELLOW" "$lo" "$hi" "$raw" "$C_RESET" >&2
           continue
@@ -6767,7 +6792,7 @@ interactive_menu() {
                 printf '  %s(out of range)%s\n' "$C_YELLOW" "$C_RESET" >&2
                 continue
               fi
-              _apply_source_switch "${_r_sources[$((_r_pick - 1))]}" || true
+              _apply_source_switch "${_r_sources[$((10#$_r_pick - 1))]}" || true
               continue
               ;;
           esac
