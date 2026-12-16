@@ -403,7 +403,7 @@ _state_json_value() {
 # shellcheck disable=SC1083
 _state_flush() {
   [ -n "$STATE_FILE" ] || return 1
-  local tmp="${STATE_FILE}.tmp.$$" k var val first=1
+  local tmp="${STATE_FILE}.tmp.$$.$RANDOM" k var val first=1
   {
     echo "{"
     for k in "${STATE_KEYS[@]}"; do
@@ -490,12 +490,19 @@ state_init() {
     STATE_CONN_SSL_CA=""
     STATE_CONN_SOCKET=""
     STATE_REDACT=""
-    _state_flush
+    local locked=0 rc=0
+    _state_lock "$STATE_FILE" && locked=1
+    if [ -f "$STATE_FILE" ]; then _state_load || rc=$?; else _state_flush || rc=$?; fi
+    [ "$locked" = 1 ] && _state_unlock "$STATE_FILE"
+    return "$rc"
   fi
 }
 
 state_set() {
   [ -n "$STATE_FILE" ] || return 0
+  local locked=0 rc=0
+  _state_lock "$STATE_FILE" && locked=1
+  _state_load 2>/dev/null || true
   local pair k v var
   for pair in "$@"; do
     k="${pair%%=*}"
@@ -507,8 +514,25 @@ state_set() {
         ;;
     esac
   done
-  _state_flush
+  _state_flush || rc=$?
+  [ "$locked" = 1 ] && _state_unlock "$STATE_FILE"
+  return "$rc"
 }
+
+_state_lock() {
+  local d="$1.lock" end=$(( SECONDS + 5 )) n=0
+  [ -d "$(dirname "$1")" ] || return 1
+  while :; do
+    mkdir "$d" 2>/dev/null && return 0
+    if [ $(( n++ % 20 )) -eq 0 ] && [ -n "$(find "$d" -maxdepth 0 -mmin +1 2>/dev/null)" ]; then
+      rmdir "$d" 2>/dev/null || true
+      continue
+    fi
+    [ "$SECONDS" -lt "$end" ] || return 1
+    sleep 0.05
+  done
+}
+_state_unlock() { rmdir "$1.lock" 2>/dev/null || true; }
 
 state_get() {
   local var
