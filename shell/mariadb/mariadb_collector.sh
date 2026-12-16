@@ -859,6 +859,20 @@ parse_args() {
     echo "parse_args: --socket and --host are mutually exclusive" >&2
     return 1
   fi
+  if [ -n "${CONN_PORT:-}" ]; then
+    case "$CONN_PORT" in
+      *[!0-9]*) echo "parse_args: --port must be a number from 1 to 65535 (got '$CONN_PORT')" >&2; return 1 ;;
+    esac
+    CONN_PORT="${CONN_PORT#"${CONN_PORT%%[!0]*}"}"
+    if [ -z "$CONN_PORT" ] || [ "${#CONN_PORT}" -gt 5 ] || [ "$CONN_PORT" -gt 65535 ]; then
+      echo "parse_args: --port must be a number from 1 to 65535" >&2
+      return 1
+    fi
+  fi
+  if [ -n "${CONN_DEFAULTS_FILE:-}" ] && { [ ! -f "$CONN_DEFAULTS_FILE" ] || [ ! -r "$CONN_DEFAULTS_FILE" ]; }; then
+    echo "parse_args: --defaults-file not found or not readable: $CONN_DEFAULTS_FILE" >&2
+    return 1
+  fi
   return 0
 }
 
@@ -2988,7 +3002,7 @@ _prompt_pending_audits() {
     } >&2
     while true; do
       local sec_answer
-      read -r -p "  Choice [Y]: " sec_answer
+      read -r -p "  Choice [Y]: " sec_answer || { echo >&2; sec_answer=c; }
       case "${sec_answer:-y}" in
         y|Y|yes|Yes|YES)
           if run_security_audit; then
@@ -3023,7 +3037,7 @@ _prompt_pending_audits() {
     } >&2
     while true; do
       local sch_answer
-      read -r -p "  Choice [Y]: " sch_answer
+      read -r -p "  Choice [Y]: " sch_answer || { echo >&2; sch_answer=c; }
       case "${sch_answer:-y}" in
         y|Y|yes|Yes|YES)
           MC_RUN_SCHEMA_DEFAULTS=1 run_schema_audit \
@@ -5643,7 +5657,7 @@ prompt_pair_recovery_action() {
     printf '%s┗%s┛%s\n' "$C_YELLOW" "$RULE" "$C_RESET"
   } >&2
   local ans
-  read -r -p "  Choice [y]: " ans
+  read -r -p "  Choice [y]: " ans || { echo >&2; ans=c; }
   case "${ans:-y}" in
     y|Y|yes|Yes|YES) echo "take_now" ;;
     r|R) echo "discard" ;;
@@ -5743,7 +5757,7 @@ prompt_timeseries_config() {
 
   printf '  %sOutput dir:%s      %s\n' "$C_DIM" "$C_RESET" "${OUTPUT_DIR:-./}" >&2
 
-  read -r -p "  Confirm and start? [Y/n]: " confirm
+  read -r -p "  Confirm and start? [Y/n]: " confirm || { echo >&2; confirm=n; }
   case "${confirm:-Y}" in
     y|Y|yes|Yes|YES) return 0 ;;
     *)     return 1 ;;
@@ -5771,7 +5785,7 @@ add_another_source() {
   } >&2
   local ans
   while true; do
-    read -r -p "  Choice [y]: " ans
+    read -r -p "  Choice [y]: " ans || { echo >&2; ans=c; }
     case "${ans:-y}" in
       y|Y|yes|Yes|YES) break ;;
       c|C) printf '  %s(cancelled — back to main menu)%s\n' "$C_DIM" "$C_RESET" >&2; return 2 ;;
@@ -6881,7 +6895,7 @@ interactive_menu() {
           } >&2
 
           local confirm
-          read -r -p "  Continue? [Y/n]: " confirm || true
+          read -r -p "  Continue? [Y/n]: " confirm || { echo >&2; confirm=n; }
           case "${confirm:-Y}" in
             y|Y|yes|Yes|YES) ;;
             *)
