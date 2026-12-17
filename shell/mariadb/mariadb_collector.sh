@@ -93,6 +93,7 @@ parse_interval() {
   local num suffix
   if [[ "$input" =~ ^([0-9]+)([smh]?)$ ]]; then
     num="${BASH_REMATCH[1]}"
+    num="${num#"${num%%[!0]*}"}"; num="${num:-0}"
     suffix="${BASH_REMATCH[2]}"
   else
     echo "parse_interval: invalid input: $input" >&2
@@ -129,6 +130,7 @@ parse_duration() {
   local num suffix
   if [[ "$input" =~ ^([0-9]+)([smh]?)$ ]]; then
     num="${BASH_REMATCH[1]}"
+    num="${num#"${num%%[!0]*}"}"; num="${num:-0}"
     suffix="${BASH_REMATCH[2]}"
   else
     echo "parse_duration: invalid input: $input" >&2
@@ -208,16 +210,55 @@ parse_ignore_users() {
   done
 }
 
+collector_pid() {
+  local pid="${1:-}" uid cmd=""
+  [[ "$pid" =~ ^[0-9]+$ ]] && [ "$pid" -gt 1 ] || return 1
+  kill -0 "$pid" 2>/dev/null || return 1
+  uid="$(ps -o uid= -p "$pid" 2>/dev/null | tr -d ' ')" || uid=""
+  [ -z "$uid" ] || [ "$uid" = "$EUID" ] || return 1
+  if [ -r "/proc/$pid/cmdline" ]; then
+    cmd="$(tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null)" || cmd=""
+  else
+    cmd="$(ps -ww -o command= -p "$pid" 2>/dev/null)" || cmd=""
+  fi
+  [ -z "$cmd" ] || [[ "$cmd" == *"$(basename "$SCRIPT_PATH")"* ]] \
+    || [[ "$cmd" == *"${MC_KIND}_collector"* ]] \
+    || { [ "${2:-}" = any ] && [[ "$cmd" == *mysql_collector* || "$cmd" == *mariadb_collector* ]]; }
+}
+
 acquire_pidfile() {
   local pidfile="$1"
   local dir
   dir="$(dirname "$pidfile")"
   mkdir -p "$dir"
+  local lock="$dir/.${MC_KIND}_collector_pidfile.lock" waited=0
+  until mkdir "$lock" 2>/dev/null; do
+    if [ -n "$(find "$lock" -maxdepth 0 -mmin +1 2>/dev/null)" ]; then
+      rmdir "$lock" 2>/dev/null || true
+      continue
+    fi
+    waited=$((waited + 1))
+    if [ "$waited" -ge 100 ]; then
+      echo "${MC_KIND}_collector: another run is starting in $dir; try again" >&2
+      return 1
+    fi
+    sleep 0.05
+  done
+  if ! _acquire_pidfile_locked "$pidfile" "$dir"; then
+    rmdir "$lock" 2>/dev/null || true
+    return 1
+  fi
+  rmdir "$lock" 2>/dev/null || true
+  return 0
+}
+
+_acquire_pidfile_locked() {
+  local pidfile="$1" dir="$2"
 
   if [ -f "$pidfile" ]; then
     local existing
     existing="$(cat "$pidfile" 2>/dev/null || true)"
-    if [ -n "$existing" ] && kill -0 "$existing" 2>/dev/null; then
+    if [ -n "$existing" ] && collector_pid "$existing"; then
       echo "mariadb_collector: another run is already running (pid $existing)" >&2
       return 1
     fi
@@ -234,7 +275,7 @@ acquire_pidfile() {
     [ -f "$f" ] || continue
     [ "$f" = "$pidfile" ] && continue
     other_pid="$(cat "$f" 2>/dev/null || true)"
-    if [ -n "$other_pid" ] && kill -0 "$other_pid" 2>/dev/null; then
+    if [ -n "$other_pid" ] && collector_pid "$other_pid"; then
       echo "mariadb_collector: another run is already running (pid $other_pid)" >&2
       return 1
     fi
@@ -401,7 +442,7 @@ _state_json_value() {
 # shellcheck disable=SC1083
 _state_flush() {
   [ -n "$STATE_FILE" ] || return 1
-  local tmp="${STATE_FILE}.tmp.$$" k var val first=1
+  local tmp="${STATE_FILE}.tmp.$$.$RANDOM" k var val first=1
   {
     echo "{"
     for k in "${STATE_KEYS[@]}"; do
@@ -488,12 +529,19 @@ state_init() {
     STATE_CONN_SSL_CA=""
     STATE_CONN_SOCKET=""
     STATE_REDACT=""
-    _state_flush
+    local locked=0 rc=0
+    _state_lock "$STATE_FILE" && locked=1
+    if [ -f "$STATE_FILE" ]; then _state_load || rc=$?; else _state_flush || rc=$?; fi
+    [ "$locked" = 1 ] && _state_unlock "$STATE_FILE"
+    return "$rc"
   fi
 }
 
 state_set() {
   [ -n "$STATE_FILE" ] || return 0
+  local locked=0 rc=0
+  _state_lock "$STATE_FILE" && locked=1
+  _state_load 2>/dev/null || true
   local pair k v var
   for pair in "$@"; do
     k="${pair%%=*}"
@@ -505,8 +553,25 @@ state_set() {
         ;;
     esac
   done
-  _state_flush
+  _state_flush || rc=$?
+  [ "$locked" = 1 ] && _state_unlock "$STATE_FILE"
+  return "$rc"
 }
+
+_state_lock() {
+  local d="$1.lock" end=$(( SECONDS + 5 )) n=0
+  [ -d "$(dirname "$1")" ] || return 1
+  while :; do
+    mkdir "$d" 2>/dev/null && return 0
+    if [ $(( n++ % 20 )) -eq 0 ] && [ -n "$(find "$d" -maxdepth 0 -mmin +1 2>/dev/null)" ]; then
+      rmdir "$d" 2>/dev/null || true
+      continue
+    fi
+    [ "$SECONDS" -lt "$end" ] || return 1
+    sleep 0.05
+  done
+}
+_state_unlock() { rmdir "$1.lock" 2>/dev/null || true; }
 
 state_get() {
   local var
@@ -793,6 +858,22 @@ parse_args() {
 
   if [ -n "${CONN_SOCKET:-}" ] && [ -n "${CONN_HOST:-}" ]; then
     echo "parse_args: --socket and --host are mutually exclusive" >&2
+    return 1
+  fi
+  if [ -n "${CONN_PORT:-}" ]; then
+    case "$CONN_PORT" in
+      *[!0-9]*) echo "parse_args: --port must be a number from 1 to 65535 (got '$CONN_PORT')" >&2; return 1 ;;
+    esac
+    CONN_PORT="${CONN_PORT#"${CONN_PORT%%[!0]*}"}"
+    if [ -z "$CONN_PORT" ] || [ "${#CONN_PORT}" -gt 5 ] || [ "$CONN_PORT" -gt 65535 ]; then
+      echo "parse_args: --port must be a number from 1 to 65535" >&2
+      return 1
+    fi
+  fi
+  # shellcheck disable=SC2088
+  case "${CONN_DEFAULTS_FILE:-}" in "~/"*) CONN_DEFAULTS_FILE="$HOME/${CONN_DEFAULTS_FILE#"~/"}" ;; esac
+  if [ -n "${CONN_DEFAULTS_FILE:-}" ] && { [ ! -f "$CONN_DEFAULTS_FILE" ] || [ ! -r "$CONN_DEFAULTS_FILE" ]; }; then
+    echo "parse_args: --defaults-file not found or not readable: $CONN_DEFAULTS_FILE" >&2
     return 1
   fi
   return 0
@@ -2251,7 +2332,12 @@ run_oneshot_mode() {
 
   local bundle="$out_dir/mysql_collector_${host_tag}_${ts}.tar.gz"
   local f_manifest="$out_dir/manifest.json"
-  write_manifest_json "$f_manifest" "oneshot" 2>/dev/null || true
+  if ! write_manifest_json "$f_manifest" "oneshot" 2>/dev/null; then
+    rm -f "$f_manifest"
+    printf '\n  %s✗ manifest.json could not be written%s — bundle not written, loose JSONs kept in %s\n\n' \
+      "$C_RED" "$C_RESET" "$out_dir" >&2
+    return 1
+  fi
   local -a tar_inputs=(
     "$(basename "$f_status")"
     "$(basename "$f_vars")"
@@ -2513,7 +2599,7 @@ pair_finalize_now() {
   pid="$(state_get one_time_pair_pid)"
   pidfile="$(state_get one_time_pair_pidfile)"
 
-  if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
+  if [ -n "$pid" ] && collector_pid "$pid"; then
     printf '  %s→ signalling bg finalizer (pid %d) to take snap 2 now...%s\n' \
       "$C_DIM" "$pid" "$C_RESET" >&2
     kill -TERM "$pid" 2>/dev/null || true
@@ -2733,16 +2819,16 @@ print_reattach_hint() {
   local root="${OUTPUT_ROOT:-$out_dir}"
   {
     printf '  %sTo return to this session later:%s\n\n' "$C_BOLD" "$C_RESET"
-    printf '      %scd %s%s\n' "$C_GREEN" "$root" "$C_RESET"
-    printf '      %s%s%s\n\n'  "$C_GREEN" "$SCRIPT_PATH" "$C_RESET"
+    printf '      %scd %q%s\n' "$C_GREEN" "$root" "$C_RESET"
+    printf '      %s%q%s\n\n'  "$C_GREEN" "$SCRIPT_PATH" "$C_RESET"
     if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
       printf '  %sShortcut — skip the chooser and jump straight to the%s\n' "$C_DIM" "$C_RESET"
       printf '  %spassword prompt for this sampler:%s\n\n' "$C_DIM" "$C_RESET"
-      printf '      %s%s --attach=%s%s\n\n' "$C_GREEN" "$SCRIPT_PATH" "$pid" "$C_RESET"
+      printf '      %s%q --attach=%s%s\n\n' "$C_GREEN" "$SCRIPT_PATH" "$pid" "$C_RESET"
     else
       printf '  %sShortcut — skip the chooser and resume this saved%s\n' "$C_DIM" "$C_RESET"
       printf '  %ssession against the same target:%s\n\n' "$C_DIM" "$C_RESET"
-      printf '      %s%s --attach=%s%s\n\n' "$C_GREEN" "$SCRIPT_PATH" "$out_dir" "$C_RESET"
+      printf '      %s%q --attach=%q%s\n\n' "$C_GREEN" "$SCRIPT_PATH" "$out_dir" "$C_RESET"
     fi
   } >&2
 }
@@ -2807,9 +2893,17 @@ _package_dead_ts_samples() {
        && finalize_innodb_events "$dir" "$dir/mysql_innodb_engine_time_series_${suffix}.json" 2>/dev/null \
        && [ -f "$dir/mysql_innodb_engine_time_series_${suffix}.json" ]; then
       files+=("mysql_innodb_engine_time_series_${suffix}.json")
+    elif [ -f "$dir/mysql_innodb_engine_time_series_${suffix}.json" ]; then
+      files+=("mysql_innodb_engine_time_series_${suffix}.json")
     fi
     if write_manifest_json "$dir/manifest.json" "timeseries" 2>/dev/null && [ -f "$dir/manifest.json" ]; then
       files+=("manifest.json")
+    else
+      rm -f "$dir/manifest.json"
+      printf '\n  %s✗ manifest.json could not be written%s — samples kept in %s for the next run\n\n' \
+        "$C_RED" "$C_RESET" "$dir" >&2
+      FINALIZE_LAST_PENDING="$dir"
+      continue
     fi
     bundle="$dir/mysql_collector_time_series_${suffix}.tar.gz"
     if COPYFILE_DISABLE=1 tar -czf "$bundle.tmp" -C "$dir" "${files[@]}" 2>/dev/null \
@@ -2914,7 +3008,7 @@ _prompt_pending_audits() {
     } >&2
     while true; do
       local sec_answer
-      read -r -p "  Choice [Y]: " sec_answer
+      read -r -p "  Choice [Y]: " sec_answer || { echo >&2; sec_answer=c; }
       case "${sec_answer:-y}" in
         y|Y|yes|Yes|YES)
           if run_security_audit; then
@@ -2949,7 +3043,7 @@ _prompt_pending_audits() {
     } >&2
     while true; do
       local sch_answer
-      read -r -p "  Choice [Y]: " sch_answer
+      read -r -p "  Choice [Y]: " sch_answer || { echo >&2; sch_answer=c; }
       case "${sch_answer:-y}" in
         y|Y|yes|Yes|YES)
           MC_RUN_SCHEMA_DEFAULTS=1 run_schema_audit \
@@ -2975,6 +3069,7 @@ _finalize_one_source() {
 
   local had_work=0
   local emit_summary="${EMIT_FINALIZE_SUMMARY:-1}"
+  FINALIZE_LAST_PENDING=""
 
   if [ "$quiet" != "quiet" ] && [ "${QUIET_SEC_PROMPT:-0}" != "1" ] \
      && [ "${MC_RUN_FINALIZE_PROMPTS:-1}" != "0" ] \
@@ -2989,7 +3084,7 @@ _finalize_one_source() {
     [ -f "$pid_path" ] || continue
     local _candidate
     _candidate=$(cat "$pid_path" 2>/dev/null || true)
-    if [ -n "$_candidate" ] && kill -0 "$_candidate" 2>/dev/null; then
+    if [ -n "$_candidate" ] && collector_pid "$_candidate"; then
       live_pid="$_candidate"
       break
     fi
@@ -3012,11 +3107,12 @@ _finalize_one_source() {
 
   _package_dead_ts_samples "$dir" && had_work=1
 
-  local session_bundle=""
-  session_bundle="$(bundle_session_artifacts "$dir")"
+  local session_bundle="" sb_rc=0
+  session_bundle="$(bundle_session_artifacts "$dir")" || sb_rc=$?
   [ -n "$session_bundle" ] && had_work=1
+  [ "$sb_rc" = 3 ] && FINALIZE_LAST_PENDING="$dir"
 
-  if [ -z "$session_bundle" ]; then
+  if [ -z "$session_bundle" ] && [ "$sb_rc" != 3 ]; then
     local pb
     for pb in "$dir"/mysql_collector_pair_*.tar.gz; do
       [ -f "$pb" ] || continue
@@ -3028,6 +3124,7 @@ _finalize_one_source() {
 
   local ts_bundle="" tb
   for tb in "$dir"/mysql_collector_time_series_*.tar.gz; do
+    [ "$sb_rc" != 3 ] || break
     [ -f "$tb" ] || continue
     if [ -z "$ts_bundle" ] || [ "$tb" -nt "$ts_bundle" ]; then
       ts_bundle="$tb"
@@ -3044,7 +3141,7 @@ _finalize_one_source() {
 
   if [ "$emit_summary" = "1" ]; then
     if [ "$had_work" = "1" ] || [ -n "$final_bundle" ]; then
-      printf '\n  %s✓ Collector ended.%s\n' "$C_GREEN" "$C_RESET" >&2
+      [ -n "${FINALIZE_LAST_PENDING:-}" ] || printf '\n  %s✓ Collector ended.%s\n' "$C_GREEN" "$C_RESET" >&2
       local -a ship=()
       if [ -n "$final_bundle" ] && [ -f "$final_bundle" ]; then
         ship+=("$final_bundle")
@@ -3058,7 +3155,7 @@ _finalize_one_source() {
         printf 'Upload this bundle for analysis: %s\n' "$b"
       done
       echo >&2
-    elif [ "$quiet" != "quiet" ]; then
+    elif [ "$quiet" != "quiet" ] && [ -z "${FINALIZE_LAST_PENDING:-}" ]; then
       local _last_bundle=""
       _last_bundle="$(state_get last_bundle 2>/dev/null || true)"
       if [ -z "$_last_bundle" ] || [ ! -f "$_last_bundle" ]; then
@@ -3076,6 +3173,9 @@ _finalize_one_source() {
         printf '\n  %s(nothing to finalize)%s\n' "$C_DIM" "$C_RESET" >&2
       fi
     fi
+    [ -z "${FINALIZE_LAST_PENDING:-}" ] || \
+      printf '\n  %s✗ Not finished:%s collected files in %s are not in a bundle yet (manifest.json could not be written).\n    They are kept; pick [8] again once the cause is fixed.\n\n' \
+        "$C_RED" "$C_RESET" "$FINALIZE_LAST_PENDING" >&2
   fi
 }
 
@@ -3178,7 +3278,7 @@ _finalize_multi_source() {
     *)
       if printf '%s' "$pick" | grep -Eq '^[0-9]+$' \
          && [ "$pick" -ge 1 ] && [ "$pick" -le "$n" ]; then
-        chosen=("${subs[$((pick - 1))]}")
+        chosen=("${subs[$((10#$pick - 1))]}")
       else
         printf '  %s(unrecognized — try a number from the list, [a], or [c])%s\n' \
           "$C_YELLOW" "$C_RESET" >&2
@@ -3187,11 +3287,12 @@ _finalize_multi_source() {
       ;;
   esac
 
-  local -a all_bundles=()
+  local -a all_bundles=() pending=()
   local s
   for s in "${chosen[@]}"; do
     EMIT_FINALIZE_SUMMARY=0 QUIET_SEC_PROMPT=1 \
       _finalize_one_source "$s" "$quiet"
+    [ -n "${FINALIZE_LAST_PENDING:-}" ] && pending+=("$FINALIZE_LAST_PENDING")
     if [ -n "$FINALIZE_LAST_BUNDLE" ] && [ -f "$FINALIZE_LAST_BUNDLE" ]; then
       all_bundles+=("$FINALIZE_LAST_BUNDLE")
     else
@@ -3201,16 +3302,21 @@ _finalize_multi_source() {
   done
 
   if [ "${#all_bundles[@]}" -gt 0 ]; then
-    printf '\n  %s✓ Collector ended.%s\n' "$C_GREEN" "$C_RESET" >&2
+    [ "${#pending[@]}" -gt 0 ] || printf '\n  %s✓ Collector ended.%s\n' "$C_GREEN" "$C_RESET" >&2
     local b
     for b in "${all_bundles[@]}"; do
       _print_bundle_summary "$b"
       printf 'Upload this bundle for analysis: %s\n' "$b"
     done
     echo >&2
-  else
+  elif [ "${#pending[@]}" -eq 0 ]; then
     printf '\n  %s(nothing to finalize)%s\n' "$C_DIM" "$C_RESET" >&2
   fi
+  local pd
+  for pd in ${pending[@]+"${pending[@]}"}; do
+    printf '\n  %s✗ Not finished:%s collected files in %s are not in a bundle yet (manifest.json could not be written).\n    They are kept; pick [8] again once the cause is fixed.\n' \
+      "$C_RED" "$C_RESET" "$pd" >&2
+  done
 }
 
 merge_session_and_ts_bundles() {
@@ -3292,14 +3398,28 @@ bundle_session_artifacts() {
   [ -z "$_session_id" ] && _session_id="$(timestamp)"
   _host_tag="$(state_get host_used)"
   [ -z "$_host_tag" ] && _host_tag="${HOSTNAME_FILE:-mysql}"
-  local _prior_innodb
-  for _prior_innodb in "$dir"/mysql_innodb_engine_*.json; do
-    [ -f "$_prior_innodb" ] || continue
-    case "$_prior_innodb" in *time_series*) continue ;; esac
-    rm -f "$_prior_innodb"
-  done
-  finalize_innodb_events "$dir" "$dir/mysql_innodb_engine_${_host_tag}_${_session_id}.json" 2>/dev/null || true
-  write_manifest_json "$dir/manifest.json" "oneshot" 2>/dev/null || true
+  local _prior_innodb _kept_innodb=""
+  if [ ! -f "$dir/.innodb_events_work.ndjson" ]; then
+    for _prior_innodb in "$dir"/mysql_innodb_engine_*.json; do
+      [ -f "$_prior_innodb" ] || continue
+      case "$_prior_innodb" in *time_series*) continue ;; esac
+      _kept_innodb=1
+    done
+  fi
+  if [ -z "$_kept_innodb" ]; then
+    for _prior_innodb in "$dir"/mysql_innodb_engine_*.json; do
+      [ -f "$_prior_innodb" ] || continue
+      case "$_prior_innodb" in *time_series*) continue ;; esac
+      rm -f "$_prior_innodb"
+    done
+    finalize_innodb_events "$dir" "$dir/mysql_innodb_engine_${_host_tag}_${_session_id}.json" 2>/dev/null || true
+  fi
+  if ! write_manifest_json "$dir/manifest.json" "oneshot" 2>/dev/null; then
+    rm -f "$dir/manifest.json"
+    printf '\n  %s✗ manifest.json could not be written%s — bundle not written, loose files kept in %s\n\n' \
+      "$C_RED" "$C_RESET" "$dir" >&2
+    return 3
+  fi
 
   local -a files=()
   local base
@@ -3412,14 +3532,21 @@ ts_finalize() {
     done < <(_loose_audit_files "$TS_OUTPUT_DIR")
   fi
 
+  local ts_manifest_failed=0
   if [ -n "$TS_OUTPUT_DIR" ]; then
     if write_manifest_json "$TS_OUTPUT_DIR/manifest.json" "timeseries" 2>/dev/null \
        && [ -f "$TS_OUTPUT_DIR/manifest.json" ]; then
       TS_FILES_FOR_TAR+=("manifest.json")
+    else
+      rm -f "$TS_OUTPUT_DIR/manifest.json"
+      ts_manifest_failed=1
     fi
   fi
 
-  if [ -n "$TS_OUTPUT_DIR" ] && [ -n "$TS_TIMESTAMP" ] && [ "${#TS_FILES_FOR_TAR[@]}" -gt 0 ]; then
+  if [ "$ts_manifest_failed" = 1 ]; then
+    printf '\n  %s✗ manifest.json could not be written%s — bundle not written, loose files kept for the next run\n\n' \
+      "$C_RED" "$C_RESET" >&2
+  elif [ -n "$TS_OUTPUT_DIR" ] && [ -n "$TS_TIMESTAMP" ] && [ "${#TS_FILES_FOR_TAR[@]}" -gt 0 ]; then
     local bundle="$TS_OUTPUT_DIR/mysql_collector_time_series_${TS_HOST_TAG:-mysql}_${TS_TIMESTAMP}.tar.gz"
     if COPYFILE_DISABLE=1 tar -czf "$bundle.tmp" -C "$TS_OUTPUT_DIR" "${TS_FILES_FOR_TAR[@]}" 2>/dev/null \
        && [ -f "$bundle.tmp" ] && mv -f "$bundle.tmp" "$bundle"; then
@@ -3729,13 +3856,28 @@ sweep_stale_cred_dirs() {
     [ -d "$d" ] && [ -O "$d" ] && [ -f "$d/owner.pid" ] || continue
     owner=$(cat "$d/owner.pid" 2>/dev/null) || continue
     case "$owner" in '' | *[!0-9]*) continue ;; esac
-    kill -0 "$owner" 2>/dev/null && continue
+    collector_pid "$owner" any && continue
     rm -rf "$d"
   done
 }
 
+sweep_stale_pair_auth() {
+  local d="${1%/}" pp p
+  [ -n "$d" ] && [ -f "$d/auth.cnf" ] || return 0
+  [ -n "${CONN_DEFAULTS_FILE:-}" ] && [ "$CONN_DEFAULTS_FILE" -ef "$d/auth.cnf" ] && return 0
+  for pp in "$d"/mysql_collector_pair_*.pid; do
+    [ -f "$pp" ] || continue
+    p="$(cat "$pp" 2>/dev/null || true)"
+    if [ -n "$p" ] && collector_pid "$p"; then return 0; fi
+  done
+  [ -n "$(find "$d/auth.cnf" -mmin +2 2>/dev/null)" ] || return 0
+  rm -f "$d/auth.cnf" 2>/dev/null || true
+  return 0
+}
+
 kill_sampler_hard() {
   local pid="$1" cred_dir
+  collector_pid "$pid" || return 0
   cred_dir=$(ps -o args= -p "$pid" 2>/dev/null \
     | sed -n 's#.*--defaults-file=\([^ ]*/mysql_collector_child\.[^/ ]*\)/\.my\.cnf.*#\1#p') \
     || cred_dir=""
@@ -4021,7 +4163,7 @@ offer_attach_to_previous() {
         ;;
       e | E)
         printf '\n  %s→ stopping sampler%s  pid %s\n' "$C_YELLOW" "$C_RESET" "$ST_PID" >&2
-        kill -TERM "$ST_PID" 2>/dev/null || true
+        collector_pid "$ST_PID" && kill -TERM "$ST_PID" 2>/dev/null || true
         local i
         for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do
           kill -0 "$ST_PID" 2>/dev/null || break
@@ -4498,6 +4640,7 @@ apply_source_subdir() {
   [ "$_root_new" = 1 ] && SESSION_CREATED_ROOTS="${SESSION_CREATED_ROOTS}$(cd "$OUTPUT_ROOT" && pwd)"$'\n'
   _invalidate_sources_cache
   _remember_source_dir "$OUTPUT_DIR"
+  sweep_stale_pair_auth "$OUTPUT_DIR"
   printf '  %s✓%s source subdir: %s\n' "$C_DIM" "$C_RESET" "$OUTPUT_DIR" >&2
 }
 
@@ -4509,6 +4652,7 @@ MENU_HINTS=()
 
 populate_menu_metadata() {
   scan_output_dir
+  sweep_stale_pair_auth "${OUTPUT_DIR:-}"
 
   state_init "${OUTPUT_DIR:-$PWD}" 2>/dev/null || true
   local one_done="${STATE_ONE_TIME_COMPLETED_AT:-}"
@@ -5107,7 +5251,7 @@ ask_about_active_run() {
       ;;
     s | S)
       printf '\n  %s→ stopping sampler%s  pid %s\n' "$C_YELLOW" "$C_RESET" "$ACTIVE_PID" >&2
-      kill -TERM "$ACTIVE_PID" 2>/dev/null || true
+      collector_pid "$ACTIVE_PID" && kill -TERM "$ACTIVE_PID" 2>/dev/null || true
       local i
       for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do
         kill -0 "$ACTIVE_PID" 2>/dev/null || break
@@ -5335,6 +5479,7 @@ _parse_pair_duration() {
   local input="$1" num suffix
   if [[ "$input" =~ ^([0-9]+)([smhd]?)$ ]]; then
     num="${BASH_REMATCH[1]}"
+    num="${num#"${num%%[!0]*}"}"; num="${num:-0}"
     suffix="${BASH_REMATCH[2]}"
   else
     return 1
@@ -5540,7 +5685,7 @@ prompt_pair_recovery_action() {
     printf '%s┗%s┛%s\n' "$C_YELLOW" "$RULE" "$C_RESET"
   } >&2
   local ans
-  read -r -p "  Choice [y]: " ans
+  read -r -p "  Choice [y]: " ans || { echo >&2; ans=c; }
   case "${ans:-y}" in
     y|Y|yes|Yes|YES) echo "take_now" ;;
     r|R) echo "discard" ;;
@@ -5563,7 +5708,7 @@ handle_oneshot_action() {
       restart)
         printf '  %skilling bg scheduler + discarding snap 1...%s\n' \
           "$C_DIM" "$C_RESET" >&2
-        kill -KILL "$pair_pid" 2>/dev/null || true
+        collector_pid "$pair_pid" && kill -KILL "$pair_pid" 2>/dev/null || true
         local _w
         for _w in 1 2 3 4 5; do kill -0 "$pair_pid" 2>/dev/null || break; sleep 1; done
         rm -rf "$out_dir/snap1" "$out_dir/snap2" "$out_dir/auth.cnf"
@@ -5640,7 +5785,7 @@ prompt_timeseries_config() {
 
   printf '  %sOutput dir:%s      %s\n' "$C_DIM" "$C_RESET" "${OUTPUT_DIR:-./}" >&2
 
-  read -r -p "  Confirm and start? [Y/n]: " confirm
+  read -r -p "  Confirm and start? [Y/n]: " confirm || { echo >&2; confirm=n; }
   case "${confirm:-Y}" in
     y|Y|yes|Yes|YES) return 0 ;;
     *)     return 1 ;;
@@ -5668,7 +5813,7 @@ add_another_source() {
   } >&2
   local ans
   while true; do
-    read -r -p "  Choice [y]: " ans
+    read -r -p "  Choice [y]: " ans || { echo >&2; ans=c; }
     case "${ans:-y}" in
       y|Y|yes|Yes|YES) break ;;
       c|C) printf '  %s(cancelled — back to main menu)%s\n' "$C_DIM" "$C_RESET" >&2; return 2 ;;
@@ -5844,7 +5989,7 @@ abort_collector() {
     for pp in "$d"/mysql_collector_time_series_*.pid; do
       [ -f "$pp" ] || continue
       cand=$(cat "$pp" 2>/dev/null || true)
-      if [ -n "$cand" ] && kill -0 "$cand" 2>/dev/null; then
+      if [ -n "$cand" ] && collector_pid "$cand"; then
         printf '  %s→ SIGTERM ts sampler pid %s%s\n' "$C_DIM" "$cand" "$C_RESET" >&2
         kill -TERM "$cand" 2>/dev/null || true
         killed_any=1
@@ -5853,7 +5998,7 @@ abort_collector() {
     for pp in "$d"/mysql_collector_pair_*.pid; do
       [ -f "$pp" ] || continue
       cand=$(cat "$pp" 2>/dev/null || true)
-      if [ -n "$cand" ] && kill -0 "$cand" 2>/dev/null; then
+      if [ -n "$cand" ] && collector_pid "$cand"; then
         printf '  %s→ SIGKILL pair finalizer pid %s (no surprise bundle)%s\n' "$C_DIM" "$cand" "$C_RESET" >&2
         kill -KILL "$cand" 2>/dev/null || true
         rm -f "$d/auth.cnf" 2>/dev/null || true
@@ -5896,6 +6041,7 @@ abort_collector() {
   fi
 
   _ABORT_BUNDLES=()
+  _ABORT_PENDING=()
   _abort_finalize_all() {
     local d b
     while IFS= read -r d; do
@@ -5904,6 +6050,7 @@ abort_collector() {
       FINALIZE_LAST_BUNDLE=""; FINALIZE_LAST_SESSION_BUNDLE=""; FINALIZE_LAST_TS_BUNDLE=""
       EMIT_FINALIZE_SUMMARY=0 QUIET_SEC_PROMPT=1 MC_RUN_FINALIZE_PROMPTS=0 \
         _finalize_one_source "$d" quiet || true
+      [ -n "${FINALIZE_LAST_PENDING:-}" ] && _ABORT_PENDING+=("$FINALIZE_LAST_PENDING")
       if [ -n "${FINALIZE_LAST_BUNDLE:-}" ] && [ -f "$FINALIZE_LAST_BUNDLE" ]; then
         _ABORT_BUNDLES+=("$FINALIZE_LAST_BUNDLE")
       else
@@ -5926,9 +6073,15 @@ abort_collector() {
   {
     if [ "${#_ABORT_BUNDLES[@]}" -gt 0 ]; then
       printf '\n  %s✓ Collector aborted — partial bundle saved%s\n' "$C_GREEN" "$C_RESET"
+    elif [ "${#_ABORT_PENDING[@]}" -gt 0 ]; then
+      printf '\n  %s✗ Collector aborted — collected files not bundled (manifest.json could not be written)%s\n' "$C_RED" "$C_RESET"
     else
       printf '\n  %s✓ Collector aborted — nothing had been collected, so no bundle%s\n' "$C_GREEN" "$C_RESET"
     fi
+    local _ap
+    for _ap in ${_ABORT_PENDING[@]+"${_ABORT_PENDING[@]}"}; do
+      printf '  kept in %s — to bundle them, run:\n      %q --attach=%q\n    and pick [8]\n' "$_ap" "$SCRIPT_PATH" "$(cd "$_ap" 2>/dev/null && pwd || echo "$_ap")"
+    done
     printf '\n'
   } >&2
 
@@ -6120,7 +6273,7 @@ _prompt_int_in_range() {
       *)
         if [[ "$raw" =~ ^[0-9]+$ ]]; then
           if [ "$raw" -ge "$lo" ] && [ "$raw" -le "$hi" ]; then
-            echo "$raw"; return 0
+            echo "$((10#$raw))"; return 0
           fi
           printf '  %s(must be between %s and %s seconds; got %s)%s\n' "$C_YELLOW" "$lo" "$hi" "$raw" "$C_RESET" >&2
           continue
@@ -6718,7 +6871,7 @@ interactive_menu() {
                 printf '  %s(out of range)%s\n' "$C_YELLOW" "$C_RESET" >&2
                 continue
               fi
-              _apply_source_switch "${_r_sources[$((_r_pick - 1))]}" || true
+              _apply_source_switch "${_r_sources[$((10#$_r_pick - 1))]}" || true
               continue
               ;;
           esac
@@ -6778,7 +6931,7 @@ interactive_menu() {
           } >&2
 
           local confirm
-          read -r -p "  Continue? [Y/n]: " confirm || true
+          read -r -p "  Continue? [Y/n]: " confirm || { echo >&2; confirm=n; }
           case "${confirm:-Y}" in
             y|Y|yes|Yes|YES) ;;
             *)
@@ -6788,7 +6941,7 @@ interactive_menu() {
           esac
 
           if [ -n "$target_pid" ]; then
-            if kill -0 "$target_pid" 2>/dev/null; then
+            if collector_pid "$target_pid"; then
               printf '\n  %s→ stopping sampler%s  pid %s\n' "$C_YELLOW" "$C_RESET" "$target_pid" >&2
               kill -TERM "$target_pid" 2>/dev/null || true
               local i
