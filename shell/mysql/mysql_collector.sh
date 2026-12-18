@@ -3085,7 +3085,7 @@ _print_bundle_summary() {
   fi
   if printf '%s\n' "$list" | grep -q 'mysql_security_'; then items="$items · security audit ✓"; else items="$items · security audit ✗"; fi
   if printf '%s\n' "$list" | grep -q 'mysql_schema_'; then items="$items · schema audit ✓"; else items="$items · schema audit ✗"; fi
-  nd="$(printf '%s\n' "$list" | grep -E 'time_series.*\.ndjson(\.gz)?$' | head -1)"
+  nd="$(printf '%s\n' "$list" | { grep -E 'time_series.*\.ndjson(\.gz)?$' || true; } | head -1)"
   if [ -n "$nd" ]; then
     local raw
     case "$nd" in
@@ -3330,8 +3330,9 @@ bundle_session_artifacts() {
   if [ -f "$bundle" ]; then
     tar -xzf "$bundle" -C "$stage" 2>/dev/null || true
   fi
+  local -a copied=()
   for base in "${files[@]}"; do
-    cp -p "$dir/$base" "$stage/$base" 2>/dev/null || true
+    cp -p "$dir/$base" "$stage/$base" 2>/dev/null && copied+=("$base")
   done
 
   local -a staged=()
@@ -3347,7 +3348,7 @@ bundle_session_artifacts() {
 
   if _tar_atomic "$bundle" "$stage" "${staged[@]}"; then
     rm -rf "$stage"
-    for base in "${files[@]}"; do
+    for base in ${copied[@]+"${copied[@]}"}; do
       rm -f "$dir/$base"
     done
     state_set "last_bundle=$bundle"
@@ -5921,7 +5922,8 @@ run_security_audit() {
 
   local f_sec="$out_dir/mysql_security_${host_tag}_${ts}.json"
   printf '\n  %s[2/2]%s running security audit queries…\n' "$C_DIM" "$C_RESET" >&2
-  if ! write_security_json "$f_sec"; then
+  if ! write_security_json "$f_sec.tmp" || ! mv -f "$f_sec.tmp" "$f_sec"; then
+    rm -f "$f_sec.tmp"
     printf '  %s✗ security audit failed%s\n' "$C_RED" "$C_RESET" >&2
     return 1
   fi
@@ -6150,7 +6152,8 @@ run_schema_audit() {
       "$C_DIM" "$timeout_sec" "$C_RESET"
   } >&2
 
-  write_schema_json "$file" "$timeout_sec" || {
+  { write_schema_json "$file.tmp" "$timeout_sec" && mv -f "$file.tmp" "$file"; } || {
+    rm -f "$file.tmp"
     printf '\n  %s✗ schema audit failed%s\n' "$C_RED" "$C_RESET" >&2
     return 1
   }
@@ -6307,7 +6310,8 @@ _schema_audit_show_completion() {
           SCHEMA_AUDIT_REUSE_LIST="$reuse_csv"
           SCHEMA_AUDIT_PRIOR_FILE="$prior_saved"
           local _wsj_rc=0
-          write_schema_json "$file2" "$picked" || _wsj_rc=$?
+          { write_schema_json "$file2.tmp" "$picked" && mv -f "$file2.tmp" "$file2"; } || _wsj_rc=$?
+          [ "$_wsj_rc" -eq 0 ] || rm -f "$file2.tmp"
           SCHEMA_AUDIT_REUSE_LIST=""
           SCHEMA_AUDIT_PRIOR_FILE=""
           [ -n "$prior_saved" ] && rm -f "$prior_saved"
@@ -6692,7 +6696,7 @@ interactive_menu() {
             fi
           fi
 
-          _finalize_one_source "$cur_dir" quiet
+          _finalize_one_source "$cur_dir" quiet || true
           if [ -n "${FINALIZE_LAST_PENDING:-}" ] || _source_has_finalize_work "$cur_dir"; then
             printf '  %s✗ the current target could not be bundled — staying on it%s\n' "$C_RED" "$C_RESET" >&2
             continue
