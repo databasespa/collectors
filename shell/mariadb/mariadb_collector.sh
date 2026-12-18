@@ -718,6 +718,8 @@ ${B}COMMON OPTIONS${N}
     --socket=PATH               Unix socket path     ${D}(mutually exclusive with --host)${N}
     --user=USER                 Username             ${D}(password via MYSQL_PWD or prompt)${N}
     --defaults-file=PATH        my.cnf-style file passed through to the mysql client
+                                ${D}(a ~/.my.cnf or ./.my.cnf does not count as a login on its${N}
+                                ${D} own — pass it here, e.g. --defaults-file=~/.my.cnf)${N}
     --login-path=NAME           Reuse a ${G}mysql_config_editor${N} login path
     --ssl-mode=MODE             ${G}PREFERRED${N} | ${G}REQUIRED${N} | ${G}VERIFY_CA${N} | ${G}VERIFY_IDENTITY${N}
     --ssl-ca / --ssl-cert / --ssl-key=PATH
@@ -3726,11 +3728,17 @@ kill_sampler_hard() {
 }
 
 _stop_sampler() {
-  local pid="$1" i=0
+  local pid="$1" i=0 max=120
+  [ "${MC_SAMPLE_QUERY_TIMEOUT_SEC:-0}" -gt "$max" ] 2>/dev/null && max="$MC_SAMPLE_QUERY_TIMEOUT_SEC"
+  max=$((max + 15))
   collector_pid "$pid" && kill -TERM "$pid" 2>/dev/null || true
-  while [ "$i" -lt 15 ] && kill -0 "$pid" 2>/dev/null; do sleep 1; i=$((i + 1)); done
+  while [ "$i" -lt "$max" ] && kill -0 "$pid" 2>/dev/null; do
+    [ "$i" -eq 15 ] && printf '  %s… waiting for the in-flight sample to finish (up to %ss)%s\n' \
+      "$C_DIM" "$max" "$C_RESET" >&2
+    sleep 1; i=$((i + 1))
+  done
   if kill -0 "$pid" 2>/dev/null; then
-    printf '  %s! still alive after 15s — force-killing%s\n' "$C_YELLOW" "$C_RESET" >&2
+    printf '  %s! still alive after %ss — force-killing%s\n' "$C_YELLOW" "$max" "$C_RESET" >&2
     kill_sampler_hard "$pid"
   fi
 }
@@ -5587,8 +5595,10 @@ prompt_timeseries_config() {
   printf '  %sOutput dir:%s      %s\n' "$C_DIM" "$C_RESET" "${OUTPUT_DIR:-./}" >&2
   [ -n "${RERUN_NOTE:-}" ] && printf '  %s↻ %s%s\n' "$C_YELLOW" "$RERUN_NOTE" "$C_RESET" >&2
 
-  read -r -p "  Confirm and start? [Y/n]: " confirm || { echo >&2; confirm=n; }
-  case "${confirm:-Y}" in
+  local def=Y hint="[Y/n]"
+  [ "${RERUN_PENDING:-0}" = 2 ] && { def=N; hint="[y/N]"; }
+  read -r -p "  Confirm and start? $hint: " confirm || { echo >&2; confirm=n; }
+  case "${confirm:-$def}" in
     y|Y|yes|Yes|YES) return 0 ;;
     *)     return 1 ;;
   esac
@@ -5839,6 +5849,15 @@ abort_collector() {
   exit 130
 }
 
+_drop_prior_audits() {
+  local prior
+  for prior in "$1/$2"_*.json; do
+    [ -f "$prior" ] && [ "$prior" != "$3" ] || continue
+    case "$prior" in *time_series*) continue ;; esac
+    rm -f "$prior"
+  done
+}
+
 run_security_audit() {
   local out_dir ts host_tag
   out_dir=$(determine_output_dir) || return 1
@@ -5851,19 +5870,13 @@ run_security_audit() {
   fi
   printf '  %s✓ all required grants present%s\n' "$C_GREEN" "$C_RESET" >&2
 
-  local prior
-  for prior in "$out_dir"/mysql_security_*.json; do
-    [ -f "$prior" ] || continue
-    case "$prior" in *time_series*) continue ;; esac
-    rm -f "$prior"
-  done
-
   local f_sec="$out_dir/mysql_security_${host_tag}_${ts}.json"
   printf '\n  %s[2/2]%s running security audit queries…\n' "$C_DIM" "$C_RESET" >&2
   if ! write_security_json "$f_sec"; then
     printf '  %s✗ security audit failed%s\n' "$C_RED" "$C_RESET" >&2
     return 1
   fi
+  _drop_prior_audits "$out_dir" mysql_security "$f_sec"
   local size size_bytes
   size=$(file_size_human "$f_sec")
   size_bytes=$(stat -f%z "$f_sec" 2>/dev/null || stat -c%s "$f_sec" 2>/dev/null || echo 0)
@@ -6083,13 +6096,6 @@ run_schema_audit() {
     esac
   fi
 
-  local prior
-  for prior in "$out_dir"/mysql_schema_*.json; do
-    [ -f "$prior" ] || continue
-    case "$prior" in *time_series*) continue ;; esac
-    rm -f "$prior"
-  done
-
   local ts file
   ts=$(timestamp)
   file="$out_dir/mysql_schema_${host_tag}_${ts}.json"
@@ -6103,6 +6109,7 @@ run_schema_audit() {
     printf '\n  %s✗ schema audit failed%s\n' "$C_RED" "$C_RESET" >&2
     return 1
   }
+  _drop_prior_audits "$out_dir" mysql_schema "$file"
 
   local f_top="$out_dir/mysql_top_queries_${host_tag}_${ts}.json"
   case "${PERF_SCHEMA_ON:-}" in
@@ -6231,9 +6238,7 @@ _schema_audit_show_completion() {
             case "$prior" in *time_series*) continue ;; esac
             if [ -z "$prior_saved" ] && [ -n "$reuse_csv" ]; then
               prior_saved="$out_dir2/.schema_prior_$$.json"
-              mv -f "$prior" "$prior_saved" 2>/dev/null || prior_saved=""
-            else
-              rm -f "$prior"
+              cp -p "$prior" "$prior_saved" 2>/dev/null || prior_saved=""
             fi
           done
 
@@ -6265,6 +6270,7 @@ _schema_audit_show_completion() {
             printf '\n  %s✗ schema audit failed%s\n' "$C_RED" "$C_RESET" >&2
             return 1
           fi
+          _drop_prior_audits "$out_dir2" mysql_schema "$file2"
           _schema_audit_record "$out_dir2" "$file2" "$picked"
           return $?
           ;;
@@ -6273,7 +6279,7 @@ _schema_audit_show_completion() {
   esac
 }
 
-_SNAP_VARS="CRED_DIR CONN_DEFAULTS_FILE CONN_LOGIN_PATH CONN_HOST CONN_PORT CONN_SOCKET CONN_USER CONN_SSL_MODE CONN_SSL_CA CONN_SSL_CERT CONN_SSL_KEY OUTPUT_ROOT OUTPUT_DIR HOSTNAME_FILE HOSTNAME_S SERVER_VERSION VERSION_COMMENT MAJOR MINOR PATCH PERF_SCHEMA_ON SYS_SCHEMA_OK IS_AURORA AURORA_VERSION STATE_FILE"
+_SNAP_VARS="CRED_DIR CONN_DEFAULTS_FILE CONN_LOGIN_PATH CONN_HOST CONN_PORT CONN_SOCKET CONN_USER CONN_SSL_MODE CONN_SSL_CA CONN_SSL_CERT CONN_SSL_KEY OUTPUT_ROOT OUTPUT_DIR HOSTNAME_FILE HOSTNAME_S SERVER_VERSION VERSION_COMMENT MAJOR MINOR PATCH PERF_SCHEMA_ON SYS_SCHEMA_OK IS_AURORA AURORA_VERSION IS_MANAGED_MARIADB MANAGED_MARIADB_VENDOR STATE_FILE"
 _snapshot_target() {
   local v
   for v in $_SNAP_VARS; do eval "_SNAP_$v=\"\${$v:-}\""; done
@@ -6293,12 +6299,15 @@ _clear_connection() {
 
 prompt_audits_choice() {
   local sec="${STATE_SECURITY_COMPLETED_AT:-}" sch="${STATE_SCHEMA_AUDIT_COMPLETED_AT:-}" ans
+  local sec_txt="not run yet" sch_txt="not run yet"
+  [ -n "$sec" ] && sec_txt="last run $(_fmt_local_ts "$sec")"
+  [ -n "$sch" ] && sch_txt="last run $(_fmt_local_ts "$sch")"
   {
     printf '\n%s┏%s┓%s\n' "$C_CYAN" "$RULE" "$C_RESET"
     printf '%s┃%s  %sAudits%s\n' "$C_CYAN" "$C_RESET" "$C_BOLD" "$C_RESET"
     printf '%s┃%s\n' "$C_CYAN" "$C_RESET"
-    printf '%s┃%s  Security  %s\n' "$C_CYAN" "$C_RESET" "${sec:+last run $(_fmt_local_ts "$sec")}${sec:-not run yet}"
-    printf '%s┃%s  Schema    %s\n' "$C_CYAN" "$C_RESET" "${sch:+last run $(_fmt_local_ts "$sch")}${sch:-not run yet}"
+    printf '%s┃%s  Security  %s\n' "$C_CYAN" "$C_RESET" "$sec_txt"
+    printf '%s┃%s  Schema    %s\n' "$C_CYAN" "$C_RESET" "$sch_txt"
     printf '%s┃%s\n' "$C_CYAN" "$C_RESET"
     printf '%s┃%s    [a]  both, security first (default)\n' "$C_CYAN" "$C_RESET"
     printf '%s┃%s    [1]  security audit only\n' "$C_CYAN" "$C_RESET"
@@ -6595,19 +6604,9 @@ interactive_menu() {
         local target_pid="${ACTIVE_PID:-}"
         local target_ndjson="${ACTIVE_RUN_NDJSON:-}"
 
-        local needs_finalize=0
-        if [ -n "$target_pid" ]; then
+        local needs_finalize=0 cur_dir="${OUTPUT_DIR:-$PWD}"
+        if [ -n "$target_pid" ] || _source_has_finalize_work "$cur_dir"; then
           needs_finalize=1
-        else
-          local cur_dir="${OUTPUT_DIR:-$PWD}" sf fname ts bundle
-          for sf in "$cur_dir"/mysql_global_status_*.json; do
-            [ -f "$sf" ] || continue
-            case "$sf" in *time_series*) continue ;; esac
-            fname=$(basename "$sf" .json)
-            ts="${fname#mysql_global_status_}"
-            bundle="$cur_dir/mysql_collector_${ts}.tar.gz"
-            if [ ! -f "$bundle" ]; then needs_finalize=1; break; fi
-          done
         fi
 
         if [ "$needs_finalize" = "1" ]; then
@@ -6622,7 +6621,7 @@ interactive_menu() {
               printf '%s┃%s  Active sampler pid %s will be stopped (SIGTERM)\n' "$C_YELLOW" "$C_RESET" "$target_pid"
               printf '%s┃%s  and the time-series bundle will be saved (%s samples so far).\n' "$C_YELLOW" "$C_RESET" "$sc"
             fi
-            printf '%s┃%s  Any pending one-time JSON files will be tarred into bundles.\n' "$C_YELLOW" "$C_RESET"
+            printf '%s┃%s  Collected files (one-time checks, audits) will be bundled.\n' "$C_YELLOW" "$C_RESET"
             printf '%s┃%s\n' "$C_YELLOW" "$C_RESET"
             printf '%s┃%s  Then you will go through the connection wizard for the new target.\n' "$C_YELLOW" "$C_RESET"
             printf '%s┗%s┛%s\n\n' "$C_YELLOW" "$RULE" "$C_RESET"
@@ -6648,7 +6647,11 @@ interactive_menu() {
             fi
           fi
 
-          finalize_session quiet
+          _finalize_one_source "$cur_dir" quiet
+          if [ -n "${FINALIZE_LAST_PENDING:-}" ] || _source_has_finalize_work "$cur_dir"; then
+            printf '  %s✗ the current target could not be bundled — staying on it%s\n' "$C_RED" "$C_RESET" >&2
+            continue
+          fi
         fi
 
         _snapshot_target
