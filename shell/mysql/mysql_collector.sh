@@ -271,7 +271,6 @@ _acquire_pidfile_locked() {
   local kind_prefix
   case "$pidfile" in
     *_time_series_*) kind_prefix="mysql_collector_time_series_" ;;
-    *_pair_*)        kind_prefix="mysql_collector_pair_" ;;
     *)               kind_prefix="mysql_collector_" ;;
   esac
   local f other_pid
@@ -301,6 +300,7 @@ parse_capability_row() {
   IFS=$'\t' read -r SERVER_VERSION HOSTNAME_S SYS_SCHEMA_OK PERF_SCHEMA_ON VERSION_COMMENT <<< "$line"
   local mmp
   mmp="$(parse_version "$SERVER_VERSION")" || return 1
+  # shellcheck disable=SC2034
   read -r MAJOR MINOR PATCH <<< "$mmp"
   HOSTNAME_FILE="$(derive_hostname_file)"
 }
@@ -373,38 +373,6 @@ STATE_KEYS=(
   conn_host conn_port conn_user conn_ssl_mode conn_ssl_ca conn_socket
   redact
 )
-STATE_VERSION=""
-STATE_SESSION_ID=""
-STATE_HOST_USED=""
-STATE_TS_COMPLETED_AT=""
-STATE_ONE_TIME_COMPLETED_AT=""
-STATE_ONE_TIME_SIZE_BYTES=""
-STATE_SECURITY_COMPLETED_AT=""
-STATE_SECURITY_SIZE_BYTES=""
-STATE_SECURITY_OK_COUNT=""
-STATE_SECURITY_FAILED_COUNT=""
-STATE_SCHEMA_AUDIT_COMPLETED_AT=""
-STATE_SCHEMA_AUDIT_SIZE_BYTES=""
-STATE_SCHEMA_AUDIT_TIMEOUT_SEC=""
-STATE_SCHEMA_AUDIT_OK_COUNT=""
-STATE_SCHEMA_AUDIT_TIMEOUT_COUNT=""
-STATE_SCHEMA_AUDIT_FAILED_CHECKS=""
-STATE_SCHEMA_AUDIT_PSOFF_COUNT=""
-STATE_LAST_BUNDLE=""
-STATE_ONE_TIME_MODE=""
-STATE_ONE_TIME_PAIR_DURATION_SEC=""
-STATE_ONE_TIME_FIRST_SNAP_AT=""
-STATE_ONE_TIME_SECOND_SNAP_AT=""
-STATE_ONE_TIME_PAIR_PID=""
-STATE_ONE_TIME_PAIR_PIDFILE=""
-STATE_ONE_TIME_PAIR_RESTART_WARNING=""
-STATE_CONN_HOST=""
-STATE_CONN_PORT=""
-STATE_CONN_USER=""
-STATE_CONN_SSL_MODE=""
-STATE_CONN_SSL_CA=""
-STATE_CONN_SOCKET=""
-STATE_REDACT=""
 
 _state_is_numeric_key() {
   case "$1" in
@@ -421,6 +389,20 @@ _state_varname() {
   k="$(printf 'STATE_%s' "$k" | tr 'a-z' 'A-Z')"
   printf '%s' "$k"
 }
+
+_state_clear() {
+  local lc=abcdefghijklmnopqrstuvwxyz uc=ABCDEFGHIJKLMNOPQRSTUVWXYZ k v c p i
+  for k in "${STATE_KEYS[@]}"; do
+    v=""
+    for ((i = 0; i < ${#k}; i++)); do
+      c="${k:i:1}"; p="${lc%%"$c"*}"
+      [ "$p" = "$lc" ] || c="${uc:${#p}:1}"
+      v+="$c"
+    done
+    eval "STATE_$v=''"
+  done
+}
+_state_clear
 
 state_path() {
   echo "${1%/}/.collector_state.json"
@@ -501,38 +483,13 @@ state_init() {
   if [ -f "$STATE_FILE" ]; then
     _state_load
   else
+    _state_clear
     STATE_VERSION="$STATE_SCHEMA_VERSION"
     STATE_SESSION_ID="$(timestamp)"
     STATE_HOST_USED="${HOSTNAME_FILE:-}"
-    STATE_TS_COMPLETED_AT=""
-    STATE_ONE_TIME_COMPLETED_AT=""
     STATE_ONE_TIME_SIZE_BYTES="0"
-    STATE_ONE_TIME_MODE=""
-    STATE_ONE_TIME_PAIR_DURATION_SEC=""
-    STATE_ONE_TIME_FIRST_SNAP_AT=""
-    STATE_ONE_TIME_SECOND_SNAP_AT=""
-    STATE_ONE_TIME_PAIR_PID=""
-    STATE_ONE_TIME_PAIR_PIDFILE=""
-    STATE_ONE_TIME_PAIR_RESTART_WARNING=""
-    STATE_SECURITY_COMPLETED_AT=""
     STATE_SECURITY_SIZE_BYTES="0"
-    STATE_SECURITY_OK_COUNT=""
-    STATE_SECURITY_FAILED_COUNT=""
-    STATE_SCHEMA_AUDIT_COMPLETED_AT=""
     STATE_SCHEMA_AUDIT_SIZE_BYTES="0"
-    STATE_SCHEMA_AUDIT_TIMEOUT_SEC=""
-    STATE_SCHEMA_AUDIT_OK_COUNT=""
-    STATE_SCHEMA_AUDIT_TIMEOUT_COUNT=""
-    STATE_SCHEMA_AUDIT_FAILED_CHECKS=""
-    STATE_SCHEMA_AUDIT_PSOFF_COUNT=""
-    STATE_LAST_BUNDLE=""
-    STATE_CONN_HOST=""
-    STATE_CONN_PORT=""
-    STATE_CONN_USER=""
-    STATE_CONN_SSL_MODE=""
-    STATE_CONN_SSL_CA=""
-    STATE_CONN_SOCKET=""
-    STATE_REDACT=""
     local locked=0 rc=0
     _state_lock "$STATE_FILE" && locked=1
     if [ -f "$STATE_FILE" ]; then _state_load || rc=$?; else _state_flush || rc=$?; fi
@@ -632,9 +589,6 @@ resolve_auth() {
   if [ -n "${CONN_LOGIN_PATH:-}" ]; then
     echo "login-path"; return 0
   fi
-  if [ -f "./.my.cnf" ]; then
-    echo "local-cnf"; return 0
-  fi
   if [ -n "${CONN_HOST:-}" ] || [ -n "${CONN_SOCKET:-}" ]; then
     echo "flags"; return 0
   fi
@@ -666,7 +620,7 @@ ${B}WHAT IT DOES${N}
   ${C}┌──────────────┬───────────────────────────────────────────────────────┐
   │ ${B}oneshot${N}      ${C}│ ${N}Status, variables, perf checks, InnoDB engine status. ${C}│
   │              │ ${D}Security and schema audits are separate menu actions${N}  ${C}│
-  │              │ ${D}([3], [4]) so they don't run unattended.${N}              ${C}│
+  │              │ ${D}([3] Audits) so they don't run unattended.${N}            ${C}│
   ├──────────────┼───────────────────────────────────────────────────────┤
   │ ${B}timeseries${N}   ${C}│ ${N}Same snapshot ${B}+${N} periodic ${G}SHOW GLOBAL STATUS${N} sampling. ${C}│
   │              │ ${D}Runs in the background; quit anytime, sampler keeps${N}   ${C}│
@@ -686,8 +640,8 @@ ${B}WHAT IT DOES${N}
   │              │ ${D}bundle automatically when the wait elapses.${N}           ${C}│
   └──────────────┴───────────────────────────────────────────────────────┘${N}
 
-  The bundle is ${B}finalized when you stop the sampler${N} (menu option ${G}[8]${N}
-  ${D}End collector and finalize${N}, or ${G}kill -TERM <pid>${N}). Files are renamed,
+  The bundle is ${B}finalized when you stop the sampler${N} (menu option ${G}[6]${N}
+  ${D}Finish and bundle${N}, or ${G}kill -TERM <pid>${N}). Files are renamed,
   the NDJSON is gzipped, and the bundle appears in the output directory.
   Pair-mode bundles ship ${G}snap1/${N} + ${G}snap2/${N} subdirs inside the tar.gz.
 
@@ -710,10 +664,10 @@ ${B}REQUIRED MYSQL PRIVILEGES${N}
 
   ${Y}┌─ What each part needs ───────────────────────────────────────────────${N}
   ${Y}│${N}  One-time / time-series   ${G}PROCESS${N} (InnoDB engine status)
-  ${Y}│${N}  Schema audit [4]         ${G}SELECT${N} on ${G}*.*${N}, ${G}sys.*${N}, ${G}performance_schema.*${N}
+  ${Y}│${N}  Schema audit [3]         ${G}SELECT${N} on ${G}*.*${N}, ${G}sys.*${N}, ${G}performance_schema.*${N}
   ${Y}│${N}  Security audit [3]       ${G}SELECT${N} on ${G}mysql.user${N}, ${G}mysql.global_grants${N},
   ${Y}│${N}                           ${G}mysql.role_edges${N}, ${G}mysql.component${N}
-  ${Y}│${N}  Server role in [5]       ${G}REPLICATION CLIENT${N} (optional)
+  ${Y}│${N}  Server role in [4]       ${G}REPLICATION CLIENT${N} (optional)
   ${Y}│${N}  The audits list any missing grant, as a runnable GRANT, before
   ${Y}│${N}  they run a query. Neither audit runs unless picked from the menu.
   ${Y}└──────────────────────────────────────────────────────────────────────${N}
@@ -725,7 +679,7 @@ ${B}REQUIRED MYSQL PRIVILEGES${N}
   ${G}-- performance_schema tables):${N}
   ${G}GRANT PROCESS, SELECT ON *.* TO 'collector'@'%';${N}
 
-  ${G}-- Optional, for primary / replica in [5] Server info:${N}
+  ${G}-- Optional, for primary / replica in [4] Server info:${N}
   ${G}GRANT REPLICATION CLIENT ON *.* TO 'collector'@'%';${N}
 
   ${D}Tip: tighten '%' to your bastion / app subnet when possible.${N}
@@ -891,13 +845,7 @@ _build_mysql_arg_array() {
 }
 
 mysql_query() {
-  if [ "${MC_NO_MORE_QUERIES:-0}" = "1" ]; then
-    return 2
-  fi
-  local sql="$1"
-  _build_mysql_arg_array
-  _MYSQL_ARGS+=("--connect-timeout=10" "-A" "-s" "-N" "--raw" "-e" "$sql")
-  mysql ${_MYSQL_ARGS[@]+"${_MYSQL_ARGS[@]}"}
+  mysql_session -e "$1"
 }
 
 mysql_session() {
@@ -905,7 +853,7 @@ mysql_session() {
     return 2
   fi
   _build_mysql_arg_array
-  _MYSQL_ARGS+=("--connect-timeout=10" "-A" "-s" "-N" "--raw")
+  _MYSQL_ARGS+=("--connect-timeout=10" "-A" "-s" "-N" "--raw" "$@")
   mysql ${_MYSQL_ARGS[@]+"${_MYSQL_ARGS[@]}"}
 }
 
@@ -1675,7 +1623,6 @@ SELECT $HINT JSON_OBJECT(
   SCHEMA_AUDIT_QUERY_NAMES=()
   SCHEMA_AUDIT_QUERY_LABELS=()
   SCHEMA_AUDIT_QUERY_STATUS=()
-  SCHEMA_AUDIT_QUERY_ELAPSED=()
   local -a queries=(
     "tables_combined|table & schema sizes (engine, schemas, tables, indexes)|q_tables_combined"
     "tables_without_primary_keys|primary keys|q_no_pk"
@@ -1691,8 +1638,9 @@ SELECT $HINT JSON_OBJECT(
   local n="${#queries[@]}"
   local idx=0 entry name label varname sql start_ts end_ts elapsed
   local val rc
-  local tables_combined_json="" no_pk="" auto_inc="" full_scans="" unused=""
-  local duplicate="" near_idx_limit="" near_col_limit="" triggers="" foreign_keys=""
+  local r_tables_combined="" r_tables_without_primary_keys="" r_auto_increment_usage=""
+  local r_full_table_scans="" r_unused_indexes="" r_redundant_indexes="" r_tables_near_index_limit=""
+  local r_tables_near_column_limit="" r_triggers="" r_foreign_keys=""
   local engine_expr schemas_expr top_tables_expr frag_expr idx_gt_data_expr large_tables_expr
 
   SCHEMA_AUDIT_STOP=0
@@ -1729,7 +1677,6 @@ SELECT $HINT JSON_OBJECT(
       case ",${SCHEMA_AUDIT_REUSE_LIST}," in
         *",${name},"*)
           SCHEMA_AUDIT_QUERY_STATUS+=("reused")
-          SCHEMA_AUDIT_QUERY_ELAPSED+=("0")
           printf '  %s[%d/%d]%s %s%-58s%s %s↻ reused from prior%s\n' \
             "$C_DIM" "$idx" "$progress_total" "$C_RESET" "$C_DIM" "$label" "$C_RESET" \
             "$C_DIM" "$C_RESET" >&2
@@ -1740,21 +1687,9 @@ SELECT $HINT JSON_OBJECT(
             frag_expr="$(_sql_json_literal "$SCHEMA_AUDIT_PRIOR_FILE" "table_fragmentation")"
             idx_gt_data_expr="$(_sql_json_literal "$SCHEMA_AUDIT_PRIOR_FILE" "indexes_larger_than_data")"
             large_tables_expr="$(_sql_json_literal "$SCHEMA_AUDIT_PRIOR_FILE" "large_tables")"
-            tables_combined_json="__REUSED__"
+            r_tables_combined="__REUSED__"
           else
-            local _val
-            _val="$(_sql_json_literal "$SCHEMA_AUDIT_PRIOR_FILE" "$name")"
-            case "$name" in
-              tables_without_primary_keys)  no_pk="$_val" ;;
-              auto_increment_usage)         auto_inc="$_val" ;;
-              full_table_scans)             full_scans="$_val" ;;
-              unused_indexes)               unused="$_val" ;;
-              redundant_indexes)            duplicate="$_val" ;;
-              tables_near_index_limit)      near_idx_limit="$_val" ;;
-              tables_near_column_limit)     near_col_limit="$_val" ;;
-              triggers)                     triggers="$_val" ;;
-              foreign_keys)                 foreign_keys="$_val" ;;
-            esac
+            printf -v "r_$name" '%s' "$(_sql_json_literal "$SCHEMA_AUDIT_PRIOR_FILE" "$name")"
           fi
           continue
           ;;
@@ -1763,23 +1698,11 @@ SELECT $HINT JSON_OBJECT(
 
     if [ "$SCHEMA_AUDIT_STOP" -eq 1 ]; then
       SCHEMA_AUDIT_QUERY_STATUS+=("skipped")
-      SCHEMA_AUDIT_QUERY_ELAPSED+=("0")
       printf '  %s[%d/%d]%s %s%-58s%s %s● skipped%s\n' \
         "$C_DIM" "$idx" "$progress_total" "$C_RESET" "$C_DIM" "$label" "$C_RESET" \
         "$C_DIM" "$C_RESET" >&2
       local _stub="JSON_OBJECT('count', NULL, 'error', 'skipped — operator stopped via Ctrl-C')"
-      case "$name" in
-        tables_combined)              tables_combined_json="$_stub" ;;
-        tables_without_primary_keys)  no_pk="$_stub" ;;
-        auto_increment_usage)         auto_inc="$_stub" ;;
-        full_table_scans)             full_scans="$_stub" ;;
-        unused_indexes)               unused="$_stub" ;;
-        redundant_indexes)            duplicate="$_stub" ;;
-        tables_near_index_limit)      near_idx_limit="$_stub" ;;
-        tables_near_column_limit)     near_col_limit="$_stub" ;;
-        triggers)                     triggers="$_stub" ;;
-        foreign_keys)                 foreign_keys="$_stub" ;;
-      esac
+      printf -v "r_$name" '%s' "$_stub"
       continue
     fi
 
@@ -1789,15 +1712,11 @@ SELECT $HINT JSON_OBJECT(
           1|ON) ;;
           *)
             SCHEMA_AUDIT_QUERY_STATUS+=("psoff")
-            SCHEMA_AUDIT_QUERY_ELAPSED+=("0")
             printf '  %s[%d/%d]%s %s%-58s%s %s– skipped (performance_schema OFF)%s\n' \
               "$C_DIM" "$idx" "$progress_total" "$C_RESET" "$C_BOLD" "$label" "$C_RESET" \
               "$C_DIM" "$C_RESET" >&2
             local _psoff="JSON_OBJECT('count', NULL, 'error', 'performance_schema is OFF')"
-            case "$name" in
-              full_table_scans) full_scans="$_psoff" ;;
-              unused_indexes)   unused="$_psoff" ;;
-            esac
+            printf -v "r_$name" '%s' "$_psoff"
             continue
             ;;
         esac
@@ -1812,7 +1731,6 @@ SELECT $HINT JSON_OBJECT(
     rc=$?
     end_ts=$SECONDS
     elapsed=$((end_ts - start_ts))
-    SCHEMA_AUDIT_QUERY_ELAPSED+=("$elapsed")
 
     if printf '%s' "$val" | grep -q "JSON_OBJECT('count', NULL, 'error'"; then
       if printf '%s' "$val" | grep -qi "maximum statement execution time\|execution.*interrupted"; then
@@ -1833,18 +1751,7 @@ SELECT $HINT JSON_OBJECT(
         "$C_GREEN" "$C_RESET" "$elapsed" >&2
     fi
 
-    case "$name" in
-      tables_combined)              tables_combined_json="$val" ;;
-      tables_without_primary_keys)  no_pk="$val" ;;
-      auto_increment_usage)         auto_inc="$val" ;;
-      full_table_scans)             full_scans="$val" ;;
-      unused_indexes)               unused="$val" ;;
-      redundant_indexes)            duplicate="$val" ;;
-      tables_near_index_limit)      near_idx_limit="$val" ;;
-      tables_near_column_limit)     near_col_limit="$val" ;;
-      triggers)                     triggers="$val" ;;
-      foreign_keys)                 foreign_keys="$val" ;;
-    esac
+    printf -v "r_$name" '%s' "$val"
   done
   trap - INT
 
@@ -1871,12 +1778,12 @@ SELECT $HINT JSON_OBJECT(
     esac
   done
 
-  if [ "$tables_combined_json" = "__REUSED__" ]; then
+  if [ "$r_tables_combined" = "__REUSED__" ]; then
     :
-  elif [ -z "$tables_combined_json" ] || \
-       printf '%s' "$tables_combined_json" | grep -q "'count', NULL"; then
+  elif [ -z "$r_tables_combined" ] || \
+       printf '%s' "$r_tables_combined" | grep -q "'count', NULL"; then
     local stub_err
-    stub_err="${tables_combined_json:-JSON_OBJECT('count', NULL, 'error', 'tables_combined: no result')}"
+    stub_err="${r_tables_combined:-JSON_OBJECT('count', NULL, 'error', 'tables_combined: no result')}"
     engine_expr="$stub_err"
     schemas_expr="$stub_err"
     top_tables_expr="$stub_err"
@@ -1884,12 +1791,12 @@ SELECT $HINT JSON_OBJECT(
     idx_gt_data_expr="$stub_err"
     large_tables_expr="$stub_err"
   else
-    engine_expr="JSON_EXTRACT($tables_combined_json, '\$.data_size_per_engine')"
-    schemas_expr="JSON_EXTRACT($tables_combined_json, '\$.schemas_by_size')"
-    top_tables_expr="JSON_EXTRACT($tables_combined_json, '\$.top_tables_by_size')"
-    frag_expr="JSON_EXTRACT($tables_combined_json, '\$.table_fragmentation')"
-    idx_gt_data_expr="JSON_EXTRACT($tables_combined_json, '\$.indexes_larger_than_data')"
-    large_tables_expr="JSON_EXTRACT($tables_combined_json, '\$.large_tables')"
+    engine_expr="JSON_EXTRACT($r_tables_combined, '\$.data_size_per_engine')"
+    schemas_expr="JSON_EXTRACT($r_tables_combined, '\$.schemas_by_size')"
+    top_tables_expr="JSON_EXTRACT($r_tables_combined, '\$.top_tables_by_size')"
+    frag_expr="JSON_EXTRACT($r_tables_combined, '\$.table_fragmentation')"
+    idx_gt_data_expr="JSON_EXTRACT($r_tables_combined, '\$.indexes_larger_than_data')"
+    large_tables_expr="JSON_EXTRACT($r_tables_combined, '\$.large_tables')"
   fi
 
   mysql_session <<SQL > "$file"
@@ -1900,18 +1807,18 @@ SELECT JSON_OBJECT(
     'data_size_per_engine',         $engine_expr,
     'schemas_by_size',              $schemas_expr,
     'top_tables_by_size',           $top_tables_expr,
-    'tables_without_primary_keys',  $no_pk,
-    'auto_increment_usage',         $auto_inc,
+    'tables_without_primary_keys',  $r_tables_without_primary_keys,
+    'auto_increment_usage',         $r_auto_increment_usage,
     'table_fragmentation',          $frag_expr,
-    'full_table_scans',             $full_scans,
-    'unused_indexes',               $unused,
-    'redundant_indexes',            $duplicate,
+    'full_table_scans',             $r_full_table_scans,
+    'unused_indexes',               $r_unused_indexes,
+    'redundant_indexes',            $r_redundant_indexes,
     'indexes_larger_than_data',     $idx_gt_data_expr,
     'large_tables',                 $large_tables_expr,
-    'tables_near_index_limit',      $near_idx_limit,
-    'tables_near_column_limit',     $near_col_limit,
-    'triggers',                     $triggers,
-    'foreign_keys',                 $foreign_keys
+    'tables_near_index_limit',      $r_tables_near_index_limit,
+    'tables_near_column_limit',     $r_tables_near_column_limit,
+    'triggers',                     $r_triggers,
+    'foreign_keys',                 $r_foreign_keys
   )
 );
 SQL
@@ -2210,12 +2117,7 @@ check_process_grant() {
     *) return 0 ;;
   esac
   local current_user grantee
-  current_user=$(mysql_query "SELECT CURRENT_USER();" 2>/dev/null | tr -d '\n\r' || true)
-  [ -z "$current_user" ] && current_user="<user>@<host>"
-  grantee="$current_user"
-  case "$current_user" in
-    *@*) grantee="'${current_user%@*}'@'${current_user##*@}'" ;;
-  esac
+  _audit_identity
   {
     printf '\n%s┏%s┓%s\n' "$C_RED" "$RULE" "$C_RESET"
     printf '%s┃%s  %s⚠ %s cannot run — missing grant%s\n' "$C_RED" "$C_RESET" "$C_BOLD" "$what" "$C_RESET"
@@ -2230,14 +2132,41 @@ check_process_grant() {
   return 1
 }
 
-check_security_grants() {
-  local current_user
+_audit_identity() {
   current_user=$(mysql_query "SELECT CURRENT_USER();" 2>/dev/null | tr -d '\n\r' || true)
-  [ -z "$current_user" ] && current_user="<user>@<host>"
-  local grantee="$current_user"
+  [ -n "$current_user" ] || current_user="<user>@<host>"
+  grantee="$current_user"
   case "$current_user" in
     *@*) grantee="'${current_user%@*}'@'${current_user##*@}'" ;;
   esac
+}
+
+_missing_grants_box() {
+  local m g
+  {
+    printf '\n%s┏%s┓%s\n' "$C_RED" "$RULE" "$C_RESET"
+    printf '%s┃%s  %s⚠ %s cannot proceed — missing grants%s\n' \
+      "$C_RED" "$C_RESET" "$C_BOLD" "$1" "$C_RESET"
+    printf '%s┃%s  Connected as: %s%s%s\n' \
+      "$C_RED" "$C_RESET" "$C_BOLD" "$current_user" "$C_RESET"
+    printf '%s┃%s\n' "$C_RED" "$C_RESET"
+    for m in "${missing[@]}"; do
+      printf '%s┃%s    • %s\n' "$C_RED" "$C_RESET" "$m"
+    done
+    printf '%s┃%s\n' "$C_RED" "$C_RESET"
+    printf '%s┃%s  Run these GRANT statements as a privileged user, then retry:\n' \
+      "$C_RED" "$C_RESET"
+    printf '%s┃%s\n' "$C_RED" "$C_RESET"
+    for g in "${grants[@]}" ${2:+"$2"}; do
+      printf '%s┃%s    %s%s%s\n' "$C_RED" "$C_RESET" "$C_GREEN" "$g" "$C_RESET"
+    done
+    printf '%s┗%s┛%s\n\n' "$C_RED" "$RULE" "$C_RESET"
+  } >&2
+}
+
+check_security_grants() {
+  local current_user grantee
+  _audit_identity
 
   local missing=()
   local grants=()
@@ -2270,28 +2199,7 @@ check_security_grants() {
     return 0
   fi
 
-  {
-    printf '\n%s┏%s┓%s\n' "$C_RED" "$RULE" "$C_RESET"
-    printf '%s┃%s  %s⚠ Security audit cannot proceed — missing grants%s\n' \
-      "$C_RED" "$C_RESET" "$C_BOLD" "$C_RESET"
-    printf '%s┃%s  Connected as: %s%s%s\n' \
-      "$C_RED" "$C_RESET" "$C_BOLD" "$current_user" "$C_RESET"
-    printf '%s┃%s\n' "$C_RED" "$C_RESET"
-    local m
-    for m in "${missing[@]}"; do
-      printf '%s┃%s    • %s\n' "$C_RED" "$C_RESET" "$m"
-    done
-    printf '%s┃%s\n' "$C_RED" "$C_RESET"
-    printf '%s┃%s  Run these GRANT statements as a privileged user, then retry:\n' \
-      "$C_RED" "$C_RESET"
-    printf '%s┃%s\n' "$C_RED" "$C_RESET"
-    local g
-    for g in "${grants[@]}"; do
-      printf '%s┃%s    %s%s%s\n' "$C_RED" "$C_RESET" "$C_GREEN" "$g" "$C_RESET"
-    done
-    printf '%s┃%s    %sFLUSH PRIVILEGES;%s\n' "$C_RED" "$C_RESET" "$C_GREEN" "$C_RESET"
-    printf '%s┗%s┛%s\n\n' "$C_RED" "$RULE" "$C_RESET"
-  } >&2
+  _missing_grants_box "Security audit" "FLUSH PRIVILEGES;"
   return 1
 }
 
@@ -2341,7 +2249,7 @@ run_oneshot_mode() {
     state_init "$out_dir"
     state_set "one_time_completed_at=$(now_iso)"
     {
-      printf '\n  %s✓ JSON files written to%s %s  (bundle created at End collector)\n' "$C_GREEN" "$C_RESET" "$out_dir"
+      printf '\n  %s✓ JSON files written to%s %s  (bundle created by [6] Finish)\n' "$C_GREEN" "$C_RESET" "$out_dir"
       printf '      %s%s%s\n'  "$C_DIM" "${f_status##*/}" "$C_RESET"
       printf '      %s%s%s\n'  "$C_DIM" "${f_vars##*/}"   "$C_RESET"
       printf '      %s%s%s\n'  "$C_DIM" "${f_checks##*/}" "$C_RESET"
@@ -2462,9 +2370,7 @@ _pair_build_bundle() {
   while IFS= read -r af; do
     [ -n "$af" ] && audits+=("$af")
   done < <(_loose_audit_files "$out_dir")
-  if COPYFILE_DISABLE=1 tar -czf "$bundle.tmp" -C "$out_dir" snap1 snap2 manifest.json \
-       ${audits[@]+"${audits[@]}"} 2>/dev/null \
-     && [ -f "$bundle.tmp" ] && mv -f "$bundle.tmp" "$bundle"; then
+  if _tar_atomic "$bundle" "$out_dir" snap1 snap2 manifest.json ${audits[@]+"${audits[@]}"}; then
     rm -rf "$out_dir/snap1" "$out_dir/snap2"
     rm -f "$out_dir/manifest.json"
     for af in ${audits[@]+"${audits[@]}"}; do
@@ -2473,9 +2379,27 @@ _pair_build_bundle() {
     echo "$bundle"
     return 0
   fi
-  rm -f "$bundle.tmp" 2>/dev/null || true
   echo "_pair_build_bundle: tar failed" >&2
   return 1
+}
+
+_pair_after_snap2() {
+  local out_dir="$1" elapsed="$2" snap2_uptime restart_flag=0 bundle size_bytes
+  state_set "one_time_second_snap_at=$(now_iso)"
+  snap2_uptime=$(_pair_extract_uptime "$out_dir/snap2")
+  if [ -n "$snap2_uptime" ] && [ "$elapsed" -gt 0 ] && [ "$snap2_uptime" -lt "$elapsed" ]; then
+    restart_flag=1
+  fi
+  state_set "one_time_pair_restart_warning=$restart_flag"
+  bundle=$(_pair_build_bundle "$out_dir") || return 1
+  size_bytes=$(stat -f%z "$bundle" 2>/dev/null || stat -c%s "$bundle" 2>/dev/null || echo 0)
+  state_set \
+    "one_time_completed_at=$(now_iso)" \
+    "one_time_size_bytes=$size_bytes" \
+    "one_time_pair_pid=" \
+    "one_time_pair_pidfile=" \
+    "last_bundle=$bundle"
+  rm -f "$out_dir/auth.cnf"
 }
 
 run_oneshot_pair_start() {
@@ -2587,27 +2511,7 @@ pair_finalizer_main() {
     state_set "one_time_pair_pid=" "one_time_pair_pidfile="
     exit 1
   fi
-  state_set "one_time_second_snap_at=$(now_iso)"
-
-  local snap2_uptime actual_elapsed restart_flag=0
-  snap2_uptime=$(_pair_extract_uptime "$out_dir/snap2")
-  actual_elapsed=$(( $(date +%s) - start_epoch ))
-  if [ -n "$snap2_uptime" ] && [ "$snap2_uptime" -lt "$actual_elapsed" ]; then
-    restart_flag=1
-  fi
-  state_set "one_time_pair_restart_warning=$restart_flag"
-
-  local bundle size_bytes
-  bundle=$(_pair_build_bundle "$out_dir") || exit 1
-  size_bytes=$(stat -f%z "$bundle" 2>/dev/null || stat -c%s "$bundle" 2>/dev/null || echo 0)
-  state_set \
-    "one_time_completed_at=$(now_iso)" \
-    "one_time_size_bytes=$size_bytes" \
-    "one_time_pair_pid=" \
-    "one_time_pair_pidfile=" \
-    "last_bundle=$bundle"
-
-  rm -f "$out_dir/auth.cnf"
+  _pair_after_snap2 "$out_dir" "$(( $(date +%s) - start_epoch ))" || exit 1
   rm -f "$pidfile"
   rm -f "$out_dir/pair_finalizer.log"
   exit 0
@@ -2624,15 +2528,8 @@ pair_finalize_now() {
     printf '  %s→ signalling bg finalizer (pid %d) to take snap 2 now...%s\n' \
       "$C_DIM" "$pid" "$C_RESET" >&2
     kill -TERM "$pid" 2>/dev/null || true
-    local i
-    for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 \
-             21 22 23 24 25 26 27 28 29 30 31 32 33 34 35 36 37 38 39 40 \
-             41 42 43 44 45 46 47 48 49 50 51 52 53 54 55 56 57 58 59 60 \
-             61 62 63 64 65 66 67 68 69 70 71 72 73 74 75 76 77 78 79 80 \
-             81 82 83 84 85 86 87 88 89 90; do
-      kill -0 "$pid" 2>/dev/null || break
-      sleep 1
-    done
+    local i=0
+    while [ "$i" -lt 90 ] && kill -0 "$pid" 2>/dev/null; do sleep 1; i=$((i + 1)); done
     if kill -0 "$pid" 2>/dev/null; then
       printf '  %s⚠ bg finalizer did not exit within 90s — killing%s\n' \
         "$C_YELLOW" "$C_RESET" >&2
@@ -2646,24 +2543,7 @@ pair_finalize_now() {
       printf '  %s✗ snap 2 failed%s\n' "$C_RED" "$C_RESET" >&2
       return 1
     fi
-    state_set "one_time_second_snap_at=$(now_iso)"
-    local snap2_uptime restart_flag=0 elapsed
-    snap2_uptime=$(_pair_extract_uptime "$out_dir/snap2")
-    elapsed=$(_iso_elapsed_sec "$(state_get one_time_first_snap_at)")
-    if [ -n "$snap2_uptime" ] && [ "$elapsed" -gt 0 ] && [ "$snap2_uptime" -lt "$elapsed" ]; then
-      restart_flag=1
-    fi
-    state_set "one_time_pair_restart_warning=$restart_flag"
-    local bundle size_bytes
-    bundle=$(_pair_build_bundle "$out_dir") || return 1
-    size_bytes=$(stat -f%z "$bundle" 2>/dev/null || stat -c%s "$bundle" 2>/dev/null || echo 0)
-    state_set \
-      "one_time_completed_at=$(now_iso)" \
-      "one_time_size_bytes=$size_bytes" \
-      "one_time_pair_pid=" \
-      "one_time_pair_pidfile=" \
-      "last_bundle=$bundle"
-    rm -f "$out_dir/auth.cnf"
+    _pair_after_snap2 "$out_dir" "$(_iso_elapsed_sec "$(state_get one_time_first_snap_at)")" || return 1
   fi
   [ -n "$(state_get one_time_completed_at)" ] && rm -f "$out_dir/pair_finalizer.log"
   return 0
@@ -2673,8 +2553,8 @@ launch_background_sampler() {
   local interval="$1" duration="$2"
 
   if [ -z "${OUTPUT_DIR:-}" ]; then
-    printf '\n  %s✗%s no active source — pick %s[7]%s Reconnect to set up a target, or %s[9]%s Add another source\n' \
-      "$C_RED" "$C_RESET" "$C_BOLD" "$C_RESET" "$C_BOLD" "$C_RESET" >&2
+    printf '\n  %s✗%s no active source — pick %s[5]%s Targets to set up a target\n' \
+      "$C_RED" "$C_RESET" "$C_BOLD" "$C_RESET" >&2
     return 1
   fi
 
@@ -2735,7 +2615,7 @@ launch_background_sampler() {
   if [ "$found" -eq 1 ] && kill -0 "$pid" 2>/dev/null; then
     printf '\n  %s✓ background sampler started%s  pid %s\n' "$C_GREEN" "$C_RESET" "$pid" >&2
     printf '  %sCollects into %s%s\n' "$C_DIM" "$OUTPUT_DIR" "$C_RESET" >&2
-    printf '  %s[1] shows live samples, [8] ends the collector and builds the bundle%s\n' "$C_DIM" "$C_RESET" >&2
+    printf '  %s[1] shows live samples, [6] ends the collector and builds the bundle%s\n' "$C_DIM" "$C_RESET" >&2
     return 0
   fi
   printf '\n  %s✗ background sampler failed to start%s (child exited during setup)\n' \
@@ -2927,8 +2807,7 @@ _package_dead_ts_samples() {
       continue
     fi
     bundle="$dir/mysql_collector_time_series_${suffix}.tar.gz"
-    if COPYFILE_DISABLE=1 tar -czf "$bundle.tmp" -C "$dir" "${files[@]}" 2>/dev/null \
-       && mv -f "$bundle.tmp" "$bundle"; then
+    if _tar_atomic "$bundle" "$dir" "${files[@]}"; then
       for f in "${files[@]}"; do rm -f "$dir/$f"; done
       rm -f "$pf" "$dir/mysql_collector_time_series_${suffix}.state"
       state_init "$dir" 2>/dev/null || true
@@ -2936,8 +2815,6 @@ _package_dead_ts_samples() {
       printf '\n  %s✓ bundled samples left by a stopped sampler%s  %s\n' \
         "$C_GREEN" "$C_RESET" "$(basename "$bundle")" >&2
       rc=0
-    else
-      rm -f "$bundle.tmp" 2>/dev/null || true
     fi
   done
   return "$rc"
@@ -3091,6 +2968,7 @@ _finalize_one_source() {
   local had_work=0
   local emit_summary="${EMIT_FINALIZE_SUMMARY:-1}"
   FINALIZE_LAST_PENDING=""
+  FINALIZE_LAST_SHIP=()
 
   if [ "$quiet" != "quiet" ] && [ "${QUIET_SEC_PROMPT:-0}" != "1" ] \
      && [ "${MC_RUN_FINALIZE_PROMPTS:-1}" != "0" ] \
@@ -3113,16 +2991,7 @@ _finalize_one_source() {
   if [ -n "$live_pid" ]; then
     printf '\n  %s→ stopping sampler in%s %s  %spid %s%s\n' \
       "$C_YELLOW" "$C_RESET" "$dir" "$C_DIM" "$live_pid" "$C_RESET" >&2
-    kill -TERM "$live_pid" 2>/dev/null || true
-    local i
-    for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do
-      kill -0 "$live_pid" 2>/dev/null || break
-      sleep 1
-    done
-    if kill -0 "$live_pid" 2>/dev/null; then
-      printf '  %s! still alive after 15s — force-killing%s\n' "$C_YELLOW" "$C_RESET" >&2
-      kill_sampler_hard "$live_pid"
-    fi
+    _stop_sampler "$live_pid"
     had_work=1
   fi
 
@@ -3156,34 +3025,22 @@ _finalize_one_source() {
   final_bundle="$(merge_session_and_ts_bundles "$session_bundle" "$ts_bundle" "$dir")"
   [ -n "$final_bundle" ] && had_work=1
 
-  FINALIZE_LAST_BUNDLE="$final_bundle"
-  FINALIZE_LAST_SESSION_BUNDLE="$session_bundle"
-  FINALIZE_LAST_TS_BUNDLE="$ts_bundle"
+  if [ -n "$final_bundle" ] && [ -f "$final_bundle" ]; then
+    FINALIZE_LAST_SHIP+=("$final_bundle")
+  else
+    [ -n "$session_bundle" ] && [ -f "$session_bundle" ] && FINALIZE_LAST_SHIP+=("$session_bundle")
+    [ -n "$ts_bundle" ]      && [ -f "$ts_bundle" ]      && FINALIZE_LAST_SHIP+=("$ts_bundle")
+  fi
 
   if [ "$emit_summary" = "1" ]; then
     if [ "$had_work" = "1" ] || [ -n "$final_bundle" ]; then
       [ -n "${FINALIZE_LAST_PENDING:-}" ] || printf '\n  %s✓ Collector ended.%s\n' "$C_GREEN" "$C_RESET" >&2
-      local -a ship=()
-      if [ -n "$final_bundle" ] && [ -f "$final_bundle" ]; then
-        ship+=("$final_bundle")
-      else
-        [ -n "$session_bundle" ] && [ -f "$session_bundle" ] && ship+=("$session_bundle")
-        [ -n "$ts_bundle" ]      && [ -f "$ts_bundle" ]      && ship+=("$ts_bundle")
-      fi
-      local b
-      for b in ${ship[@]+"${ship[@]}"}; do
-        _print_bundle_summary "$b"
-        printf 'Upload this bundle for analysis: %s\n' "$b"
-      done
-      echo >&2
+      _print_ship ${FINALIZE_LAST_SHIP[@]+"${FINALIZE_LAST_SHIP[@]}"}
     elif [ "$quiet" != "quiet" ] && [ -z "${FINALIZE_LAST_PENDING:-}" ]; then
       local _last_bundle=""
       _last_bundle="$(state_get last_bundle 2>/dev/null || true)"
       if [ -z "$_last_bundle" ] || [ ! -f "$_last_bundle" ]; then
-        for _last_bundle in "$dir"/mysql_collector_*.tar.gz; do
-          [ -f "$_last_bundle" ] || continue
-          case "$_last_bundle" in *time_series*) continue ;; esac
-        done
+        for _last_bundle in "$dir"/mysql_collector_*.tar.gz; do :; done
         [ -f "$_last_bundle" ] || _last_bundle=""
       fi
       if [ -n "$_last_bundle" ] && [ -f "$_last_bundle" ]; then
@@ -3194,10 +3051,22 @@ _finalize_one_source() {
         printf '\n  %s(nothing to finalize)%s\n' "$C_DIM" "$C_RESET" >&2
       fi
     fi
-    [ -z "${FINALIZE_LAST_PENDING:-}" ] || \
-      printf '\n  %s✗ Not finished:%s collected files in %s are not in a bundle yet (manifest.json could not be written).\n    They are kept; pick [8] again once the cause is fixed.\n\n' \
-        "$C_RED" "$C_RESET" "$FINALIZE_LAST_PENDING" >&2
+    [ -z "${FINALIZE_LAST_PENDING:-}" ] || { _print_not_finished "$FINALIZE_LAST_PENDING"; echo >&2; }
   fi
+}
+
+_print_ship() {
+  local b
+  for b in "$@"; do
+    _print_bundle_summary "$b"
+    printf 'Upload this bundle for analysis: %s\n' "$b"
+  done
+  echo >&2
+}
+
+_print_not_finished() {
+  printf '\n  %s✗ Not finished:%s collected files in %s are not in a bundle yet (manifest.json could not be written).\n    They are kept; pick [6] again once the cause is fixed.\n' \
+    "$C_RED" "$C_RESET" "$1" >&2
 }
 
 _print_bundle_summary() {
@@ -3250,8 +3119,8 @@ _finalize_multi_source() {
 
   {
     printf '\n%s┏%s┓%s\n' "$C_YELLOW" "$RULE" "$C_RESET"
-    printf '%s┃%s  %sEnd collector and finalize%s — %d source%s detected\n' \
-      "$C_YELLOW" "$C_RESET" "$C_BOLD" "$C_RESET" "$n" "$([ "$n" -eq 1 ] && echo "" || echo "s")"
+    printf '%s┃%s  %sFinish and bundle%s — %d sources detected\n' \
+      "$C_YELLOW" "$C_RESET" "$C_BOLD" "$C_RESET" "$n"
     printf '%s┃%s\n' "$C_YELLOW" "$C_RESET"
     local i=1 d name state_sec state_one pid_path samp_state
     for d in "${subs[@]}"; do
@@ -3314,30 +3183,17 @@ _finalize_multi_source() {
     EMIT_FINALIZE_SUMMARY=0 QUIET_SEC_PROMPT=1 \
       _finalize_one_source "$s" "$quiet"
     [ -n "${FINALIZE_LAST_PENDING:-}" ] && pending+=("$FINALIZE_LAST_PENDING")
-    if [ -n "$FINALIZE_LAST_BUNDLE" ] && [ -f "$FINALIZE_LAST_BUNDLE" ]; then
-      all_bundles+=("$FINALIZE_LAST_BUNDLE")
-    else
-      [ -n "$FINALIZE_LAST_SESSION_BUNDLE" ] && all_bundles+=("$FINALIZE_LAST_SESSION_BUNDLE")
-      [ -n "$FINALIZE_LAST_TS_BUNDLE" ]      && all_bundles+=("$FINALIZE_LAST_TS_BUNDLE")
-    fi
+    all_bundles+=(${FINALIZE_LAST_SHIP[@]+"${FINALIZE_LAST_SHIP[@]}"})
   done
 
   if [ "${#all_bundles[@]}" -gt 0 ]; then
     [ "${#pending[@]}" -gt 0 ] || printf '\n  %s✓ Collector ended.%s\n' "$C_GREEN" "$C_RESET" >&2
-    local b
-    for b in "${all_bundles[@]}"; do
-      _print_bundle_summary "$b"
-      printf 'Upload this bundle for analysis: %s\n' "$b"
-    done
-    echo >&2
+    _print_ship "${all_bundles[@]}"
   elif [ "${#pending[@]}" -eq 0 ]; then
     printf '\n  %s(nothing to finalize)%s\n' "$C_DIM" "$C_RESET" >&2
   fi
   local pd
-  for pd in ${pending[@]+"${pending[@]}"}; do
-    printf '\n  %s✗ Not finished:%s collected files in %s are not in a bundle yet (manifest.json could not be written).\n    They are kept; pick [8] again once the cause is fixed.\n' \
-      "$C_RED" "$C_RESET" "$pd" >&2
-  done
+  for pd in ${pending[@]+"${pending[@]}"}; do _print_not_finished "$pd"; done
 }
 
 merge_session_and_ts_bundles() {
@@ -3382,8 +3238,7 @@ merge_session_and_ts_bundles() {
   fi
 
   local unified="$session_bundle"
-  if COPYFILE_DISABLE=1 tar -czf "$unified.tmp" -C "$tmp" "${all[@]}" 2>/dev/null \
-     && mv -f "$unified.tmp" "$unified"; then
+  if _tar_atomic "$unified" "$tmp" "${all[@]}"; then
     rm -f "$ts_bundle"
     rm -rf "$tmp"
     echo "$unified"
@@ -3391,7 +3246,6 @@ merge_session_and_ts_bundles() {
   fi
 
   rm -rf "$tmp"
-  rm -f "$unified.tmp" 2>/dev/null
   return 0
 }
 
@@ -3489,8 +3343,7 @@ bundle_session_artifacts() {
     return 0
   fi
 
-  if COPYFILE_DISABLE=1 tar -czf "$bundle.tmp" -C "$stage" "${staged[@]}" 2>/dev/null \
-     && [ -f "$bundle.tmp" ] && mv -f "$bundle.tmp" "$bundle"; then
+  if _tar_atomic "$bundle" "$stage" "${staged[@]}"; then
     rm -rf "$stage"
     for base in "${files[@]}"; do
       rm -f "$dir/$base"
@@ -3500,7 +3353,6 @@ bundle_session_artifacts() {
     return 0
   fi
   rm -rf "$stage"
-  rm -f "$bundle.tmp" 2>/dev/null
   return 0
 }
 
@@ -3509,7 +3361,6 @@ TS_TIMESTAMP=""
 TS_NDJSON_PATH=""
 TS_PIDFILE=""
 TS_STATEFILE=""
-TS_CRED_DIR=""
 TS_FINALIZED=0
 TS_STOP=0
 TS_FILES_FOR_TAR=()
@@ -3569,8 +3420,7 @@ ts_finalize() {
       "$C_RED" "$C_RESET" >&2
   elif [ -n "$TS_OUTPUT_DIR" ] && [ -n "$TS_TIMESTAMP" ] && [ "${#TS_FILES_FOR_TAR[@]}" -gt 0 ]; then
     local bundle="$TS_OUTPUT_DIR/mysql_collector_time_series_${TS_HOST_TAG:-mysql}_${TS_TIMESTAMP}.tar.gz"
-    if COPYFILE_DISABLE=1 tar -czf "$bundle.tmp" -C "$TS_OUTPUT_DIR" "${TS_FILES_FOR_TAR[@]}" 2>/dev/null \
-       && [ -f "$bundle.tmp" ] && mv -f "$bundle.tmp" "$bundle"; then
+    if _tar_atomic "$bundle" "$TS_OUTPUT_DIR" "${TS_FILES_FOR_TAR[@]}"; then
       local f
       for f in "${TS_FILES_FOR_TAR[@]}"; do
         rm -f "$TS_OUTPUT_DIR/$f"
@@ -3586,7 +3436,6 @@ ts_finalize() {
         printf '    %s%s%s   %s(%s)%s\n\n' "$C_BOLD" "$bundle" "$C_RESET" "$C_DIM" "${size:-?}" "$C_RESET"
       } >&2
     else
-      rm -f "$bundle.tmp" 2>/dev/null || true
       printf '\n  %s✗ bundle creation failed%s — loose files kept for the next run\n\n' \
         "$C_RED" "$C_RESET" >&2
     fi
@@ -3594,9 +3443,6 @@ ts_finalize() {
 
   release_pidfile "$TS_PIDFILE"
   [ -n "$TS_STATEFILE" ] && [ -f "$TS_STATEFILE" ] && rm -f "$TS_STATEFILE"
-  if [ -n "$TS_CRED_DIR" ] && [ -d "$TS_CRED_DIR" ]; then
-    rm -rf "$TS_CRED_DIR"
-  fi
   if [ "$CLEANUP_SELF_CRED" = "1" ] && [ -n "${CONN_DEFAULTS_FILE:-}" ]; then
     local cnf_dir
     cnf_dir="$(dirname "$CONN_DEFAULTS_FILE")"
@@ -3660,11 +3506,7 @@ _fetch_innodb_snapshot() {
   _build_mysql_arg_array
   _MYSQL_ARGS+=("--connect-timeout=5" "-A" "-s" "-N" "--raw"
                 "-e" "SELECT $INNODB_SNAPSHOT_SQL;")
-  if [ -n "$runner" ]; then
-    out=$($runner mysql ${_MYSQL_ARGS[@]+"${_MYSQL_ARGS[@]}"} 2>/dev/null); rc=$?
-  else
-    out=$(mysql ${_MYSQL_ARGS[@]+"${_MYSQL_ARGS[@]}"} 2>/dev/null); rc=$?
-  fi
+  out=$($runner mysql ${_MYSQL_ARGS[@]+"${_MYSQL_ARGS[@]}"} 2>/dev/null); rc=$?
   if [ "$rc" -ne 0 ] || [ -z "$out" ]; then
     printf 'null'
   else
@@ -3704,11 +3546,7 @@ write_ndjson_sample() {
       _build_mysql_arg_array
       _MYSQL_ARGS+=("--connect-timeout=5" "-A" "-s" "-N" "--raw"
                     "-e" "$inner_status_sql; $COM_NATIVE_SQL")
-      if [ -n "$runner" ]; then
-        status_json=$($runner mysql ${_MYSQL_ARGS[@]+"${_MYSQL_ARGS[@]}"} 2>&1); rc=$?
-      else
-        status_json=$(mysql ${_MYSQL_ARGS[@]+"${_MYSQL_ARGS[@]}"} 2>&1); rc=$?
-      fi
+      status_json=$($runner mysql ${_MYSQL_ARGS[@]+"${_MYSQL_ARGS[@]}"} 2>&1); rc=$?
       if [ "$rc" -eq 0 ]; then
         status_json=$(_merge_status_com "$status_json")
       fi
@@ -3718,11 +3556,7 @@ write_ndjson_sample() {
       _MYSQL_ARGS+=("--connect-timeout=5" "-A" "-s" "-N" "--raw"
                     "-e" "SHOW GLOBAL STATUS")
       local raw
-      if [ -n "$runner" ]; then
-        raw=$($runner mysql ${_MYSQL_ARGS[@]+"${_MYSQL_ARGS[@]}"} 2>&1); rc=$?
-      else
-        raw=$(mysql ${_MYSQL_ARGS[@]+"${_MYSQL_ARGS[@]}"} 2>&1); rc=$?
-      fi
+      raw=$($runner mysql ${_MYSQL_ARGS[@]+"${_MYSQL_ARGS[@]}"} 2>&1); rc=$?
       if [ "$rc" -eq 0 ]; then
         status_json=$(printf '%s\n' "$raw" | show_status_to_json 1)
       else
@@ -3937,6 +3771,27 @@ kill_sampler_hard() {
   if [ -n "$cred_dir" ] && [ -d "$cred_dir" ]; then
     rm -rf "$cred_dir"
   fi
+}
+
+_stop_sampler() {
+  local pid="$1" i=0
+  collector_pid "$pid" && kill -TERM "$pid" 2>/dev/null || true
+  while [ "$i" -lt 15 ] && kill -0 "$pid" 2>/dev/null; do sleep 1; i=$((i + 1)); done
+  if kill -0 "$pid" 2>/dev/null; then
+    printf '  %s! still alive after 15s — force-killing%s\n' "$C_YELLOW" "$C_RESET" >&2
+    kill_sampler_hard "$pid"
+  fi
+}
+
+_tar_atomic() {
+  local bundle="$1" dir="$2"
+  shift 2
+  if COPYFILE_DISABLE=1 tar -czf "$bundle.tmp" -C "$dir" "$@" 2>/dev/null \
+     && [ -f "$bundle.tmp" ] && mv -f "$bundle.tmp" "$bundle"; then
+    return 0
+  fi
+  rm -f "$bundle.tmp" 2>/dev/null || true
+  return 1
 }
 
 cnf_quote() {
@@ -4216,16 +4071,7 @@ offer_attach_to_previous() {
         ;;
       e | E)
         printf '\n  %s→ stopping sampler%s  pid %s\n' "$C_YELLOW" "$C_RESET" "$ST_PID" >&2
-        collector_pid "$ST_PID" && kill -TERM "$ST_PID" 2>/dev/null || true
-        local i
-        for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do
-          kill -0 "$ST_PID" 2>/dev/null || break
-          sleep 1
-        done
-        if kill -0 "$ST_PID" 2>/dev/null; then
-          printf '  %s! still alive after 15s — force-killing%s\n' "$C_YELLOW" "$C_RESET" >&2
-          kill_sampler_hard "$ST_PID"
-        fi
+        _stop_sampler "$ST_PID"
         OUTPUT_DIR="$ST_OUTPUT_DIR" finalize_session || true
         exit 0
         ;;
@@ -4417,8 +4263,6 @@ scan_output_dir() {
         ACTIVE_RUN_KIND="one_time"
       fi
       break
-    else
-      :
     fi
   done
 
@@ -4577,36 +4421,20 @@ _apply_source_switch() {
     return 1
   fi
 
-  local _o_cred="${CRED_DIR:-}" _o_defaults="${CONN_DEFAULTS_FILE:-}" _o_login="${CONN_LOGIN_PATH:-}"
-  local _o_host="${CONN_HOST:-}" _o_port="${CONN_PORT:-}" _o_socket="${CONN_SOCKET:-}" _o_user="${CONN_USER:-}"
-  local _o_ssl_mode="${CONN_SSL_MODE:-}" _o_ssl_ca="${CONN_SSL_CA:-}"
-  local _o_ssl_cert="${CONN_SSL_CERT:-}" _o_ssl_key="${CONN_SSL_KEY:-}"
-  local _o_out="${OUTPUT_DIR:-}" _o_root="${OUTPUT_ROOT:-}" _o_hostfile="${HOSTNAME_FILE:-}"
-  local _o_hostname="${HOSTNAME_S:-}" _o_version="${SERVER_VERSION:-}" _o_comment="${VERSION_COMMENT:-}"
-  local _o_major="${MAJOR:-}" _o_minor="${MINOR:-}" _o_patch="${PATCH:-}"
-  local _o_ps="${PERF_SCHEMA_ON:-}" _o_sys="${SYS_SCHEMA_OK:-}" _o_aurora="${IS_AURORA:-}" _o_aurora_v="${AURORA_VERSION:-}"
+  _snapshot_target
   local _o_redact="${REDACT:-}"
   CRED_DIR=""
   CONN_SSL_CERT=""; CONN_SSL_KEY=""
   ATTACH_FROM_JSON=1
   if ! attach_using_state || ! { run_capability_probe; }; then
-    [ -n "$CRED_DIR" ] && rm -rf "$CRED_DIR"
-    CRED_DIR="$_o_cred"; CONN_DEFAULTS_FILE="$_o_defaults"; CONN_LOGIN_PATH="$_o_login"
-    CONN_HOST="$_o_host"; CONN_PORT="$_o_port"; CONN_SOCKET="$_o_socket"; CONN_USER="$_o_user"
-    CONN_SSL_MODE="$_o_ssl_mode"; CONN_SSL_CA="$_o_ssl_ca"
-    CONN_SSL_CERT="$_o_ssl_cert"; CONN_SSL_KEY="$_o_ssl_key"
-    OUTPUT_DIR="$_o_out"; OUTPUT_ROOT="$_o_root"; HOSTNAME_FILE="$_o_hostfile"
-    HOSTNAME_S="$_o_hostname"; SERVER_VERSION="$_o_version"; VERSION_COMMENT="$_o_comment"
-    MAJOR="$_o_major"; MINOR="$_o_minor"; PATCH="$_o_patch"
-    PERF_SCHEMA_ON="$_o_ps"; SYS_SCHEMA_OK="$_o_sys"; IS_AURORA="$_o_aurora"; AURORA_VERSION="$_o_aurora_v"
+    _restore_target
     REDACT="$_o_redact"
-    STATE_FILE=""
-    state_init "${OUTPUT_DIR:-$PWD}" 2>/dev/null || true
+    [ -n "${OUTPUT_DIR:-}" ] || state_init "$PWD" 2>/dev/null || true
     printf '\n  %s✗ could not connect to %s — still on %s%s\n' \
       "$C_RED" "$(basename "$target_dir")" "${HOSTNAME_FILE:-the previous source}" "$C_RESET" >&2
     return 1
   fi
-  [ -n "$_o_cred" ] && [ "$_o_cred" != "$CRED_DIR" ] && rm -rf "$_o_cred"
+  [ -n "${_SNAP_CRED_DIR:-}" ] && [ "$_SNAP_CRED_DIR" != "$CRED_DIR" ] && rm -rf "$_SNAP_CRED_DIR"
 
   OUTPUT_DIR="$target_dir"
   OUTPUT_ROOT="$(dirname "$target_dir")"
@@ -4765,7 +4593,7 @@ populate_menu_metadata() {
       *)    samples_loose=$(wc -l < "$TS_LOOSE_NDJSON" 2>/dev/null | tr -d ' ') ;;
     esac
     ts_dot="${C_YELLOW}●${C_RESET}"
-    ts_meta="stopped · $samples_loose samples · pending finalize ([8] to bundle)"
+    ts_meta="stopped · $samples_loose samples · pending finalize ([6] to bundle)"
   elif [ -n "$LAST_TIMESERIES_BUNDLE" ]; then
     ts_dot="${C_GREEN}●${C_RESET}"
     ts_meta="last: $LAST_TIMESERIES_TS  ($LAST_TIMESERIES_SIZE)"
@@ -4777,10 +4605,9 @@ populate_menu_metadata() {
     ts_meta="not run yet"
   fi
 
-  local sec_dot sec_meta
+  local sec_meta
   local sec_done="${STATE_SECURITY_COMPLETED_AT:-}"
   if [ -n "$sec_done" ]; then
-    sec_dot="${C_GREEN}●${C_RESET}"
     sec_meta="last: $(_fmt_local_ts "$sec_done")"
     if [ -n "${STATE_SECURITY_OK_COUNT:-}" ]; then
       sec_meta="$sec_meta  ·  ${STATE_SECURITY_OK_COUNT} ok"
@@ -4788,16 +4615,14 @@ populate_menu_metadata() {
         sec_meta="$sec_meta, ${STATE_SECURITY_FAILED_COUNT} failed"
     fi
   else
-    sec_dot="${C_DIM}○${C_RESET}"
     sec_meta="not run yet"
   fi
 
-  local sch_dot sch_meta
+  local sch_meta
   local sch_done="${STATE_SCHEMA_AUDIT_COMPLETED_AT:-}"
   local sch_ok="${STATE_SCHEMA_AUDIT_OK_COUNT:-}"
   local sch_to="${STATE_SCHEMA_AUDIT_TIMEOUT_COUNT:-}"
   if [ -n "$sch_done" ]; then
-    sch_dot="${C_GREEN}●${C_RESET}"
     local _sch_local; _sch_local=$(_fmt_local_ts "$sch_done")
     if [ -n "$sch_to" ] && [ "${sch_to:-0}" -gt 0 ] 2>/dev/null; then
       sch_meta="last: $_sch_local  ·  ${sch_ok:-0} ok / ${sch_to} timeout"
@@ -4807,7 +4632,6 @@ populate_menu_metadata() {
     [ "${STATE_SCHEMA_AUDIT_PSOFF_COUNT:-0}" -gt 0 ] 2>/dev/null && \
       sch_meta="$sch_meta, ${STATE_SCHEMA_AUDIT_PSOFF_COUNT} skipped (performance_schema OFF)"
   else
-    sch_dot="${C_DIM}○${C_RESET}"
     sch_meta="not run yet"
     case "${PERF_SCHEMA_ON:-}" in
       1|ON) ;;
@@ -4846,33 +4670,30 @@ populate_menu_metadata() {
     MENU_LABELS+=("$4");  MENU_HINTS+=("$5")
   }
 
-  local _sidx _stot _add_hint _reconnect_hint
+  local _sidx _stot _targets_hint=""
   read -r _sidx _stot <<< "$(count_sources)"
-  if [ "${_stot:-1}" -ge 2 ]; then
-    _add_hint="add another target"
-    _reconnect_hint="switch to a saved session or a new target"
-  else
-    _add_hint="start a second target"
-    _reconnect_hint=""
+  [ "${_stot:-1}" -ge 2 ] && _targets_hint="$_stot sessions · switch, or connect a new target"
+
+  local aud_dot="${C_DIM}○${C_RESET}"
+  if [ -n "${STATE_SECURITY_COMPLETED_AT:-}" ] && [ -n "${STATE_SCHEMA_AUDIT_COMPLETED_AT:-}" ]; then
+    aud_dot="${C_GREEN}●${C_RESET}"
+  elif [ -n "${STATE_SECURITY_COMPLETED_AT:-}${STATE_SCHEMA_AUDIT_COMPLETED_AT:-}" ]; then
+    aud_dot="${C_YELLOW}◐${C_RESET}"
   fi
 
-  _menu_add "time_series"   "1" "$ts_dot"  "Time-series sampling"       "$ts_meta"
+  _menu_add "time_series" "1" "$ts_dot"  "Time-series sampling"        "$ts_meta"
   if [ -n "$TS_SAMPLER_PID" ]; then
     one_dot="${C_DIM}–${C_RESET}"
     one_meta="${C_DIM}not available while time-series sampling runs${C_RESET}"
   fi
-  _menu_add "one_time"      "2" "$one_dot" "One-time health checks"     "$one_meta"
-  _menu_add "security"      "3" "$sec_dot" "Security audit"             "$sec_meta"
-  _menu_add "schema_audit"  "4" "$sch_dot" "Schema audit"               "$sch_meta"
-  _menu_add "server_info"   "5" " "        "Show server info"           ""
-  _menu_add "recent_runs"   "6" " "        "View recent runs"           ""
-  _menu_add "reconnect"     "7" " "        "Reconnect / change target"  "$_reconnect_hint"
-  _menu_add "end_finalize"  "8" "$end_dot" "End collector and finalize" "$end_hint"
-  _menu_add "add_source"    "9" " "        "Add another source"         "$_add_hint"
-
-  _menu_add "help"  "h" " " "Help" ""
-  _menu_add "quit"  "q" " " "Quit" "$quit_hint"
-  _menu_add "abort" "x" "$abort_dot" "Abort collector" "$abort_hint"
+  _menu_add "one_time"    "2" "$one_dot" "One-time health checks"      "$one_meta"
+  _menu_add "audits"      "3" "$aud_dot" "Audits (security, schema)"   "security: $sec_meta · schema: $sch_meta"
+  _menu_add "status"      "4" " "        "Server info and recent runs" ""
+  _menu_add "targets"     "5" " "        "Targets"                     "$_targets_hint"
+  _menu_add "finish"      "6" "$end_dot" "Finish and bundle"           "$end_hint"
+  _menu_add "help" "h" " " "Help" ""
+  _menu_add "quit" "q" " " "Quit" "$quit_hint"
+  [ "$MENU_ABORT_IDLE" = "1" ] || _menu_add "abort" "x" "$abort_dot" "Abort collector" "$abort_hint"
 }
 
 # shellcheck disable=SC2088
@@ -4896,7 +4717,7 @@ render_menu_header() {
   local src_total
   read -r _ src_total <<< "$(count_sources)"
   if [ "${src_total:-1}" -ge 2 ]; then
-    sessions_line="this one + $((src_total - 1)) saved — [7] to switch"
+    sessions_line="this one + $((src_total - 1)) saved — [5] to switch"
   fi
 
   {
@@ -4929,7 +4750,7 @@ render_menu_header() {
         "$C_CYAN" "$C_RESET" "$C_GREEN" "$C_RESET" \
         "$ACTIVE_PID" "$(_fmt_seconds_short "$_p_elapsed")" \
         "$(_fmt_seconds_short "$_p_remaining")"
-      printf '%s┃%s    %s[q] leaves it running · [2] takes snap 2 early · [8] takes snap 2 and builds the bundle%s\n' \
+      printf '%s┃%s    %s[q] leaves it running · [2] takes snap 2 early · [6] takes snap 2 and builds the bundle%s\n' \
         "$C_CYAN" "$C_RESET" "$C_DIM" "$C_RESET"
       _render_audit_reminder "before snap 2"
     elif [ -n "$ACTIVE_PID" ]; then
@@ -4954,7 +4775,7 @@ render_menu_header() {
       printf '%s┃%s  %s● Sampler running%s   pid %s · %s samples%s · started %s\n' \
         "$C_CYAN" "$C_RESET" "$C_GREEN" "$C_RESET" \
         "$ACTIVE_PID" "$samples_disp" "$first_disp" "${ACTIVE_RUN_STARTED:-?}"
-      printf '%s┃%s    %s%s[q] leaves it running, [8] stops it and builds the bundle%s\n' \
+      printf '%s┃%s    %s%s[q] leaves it running, [6] stops it and builds the bundle%s\n' \
         "$C_CYAN" "$C_RESET" "$C_DIM" "${cadence_disp:+$cadence_disp · }" "$C_RESET"
       _render_audit_reminder "before the window ends"
     fi
@@ -5001,11 +4822,11 @@ render_menu_items() {
 _render_audit_reminder() {
   local when="$1" sec="${STATE_SECURITY_COMPLETED_AT:-}" sch="${STATE_SCHEMA_AUDIT_COMPLETED_AT:-}" what=""
   if [ -z "$sec" ] && [ -z "$sch" ]; then
-    what="[3] Security and [4] Schema don't run on their own — run them $when."
+    what="[3] Audits: security and schema don't run on their own — run them $when."
   elif [ -z "$sec" ]; then
-    what="[3] Security doesn't run on its own — run it $when."
+    what="[3] Audits: security doesn't run on its own — run it $when."
   elif [ -z "$sch" ]; then
-    what="[4] Schema doesn't run on its own — run it $when."
+    what="[3] Audits: schema doesn't run on its own — run it $when."
   fi
   [ -n "$what" ] || return 0
   printf '%s┃%s    %s%s%s\n' "$C_CYAN" "$C_RESET" "$C_YELLOW" "$what" "$C_RESET"
@@ -5047,39 +4868,27 @@ tui_read_choice() {
         echo "${MENU_TAGS[$sel]}"
         return
         ;;
-      1) echo "time_series";   return ;;
-      2) echo "one_time";      return ;;
-      3) echo "security";      return ;;
-      4) echo "schema_audit";  return ;;
-      5) echo "server_info";   return ;;
-      6) echo "recent_runs";   return ;;
-      7) echo "reconnect";     return ;;
-      8) echo "end_finalize";  return ;;
-      9) echo "add_source";    return ;;
-      h|H) echo "help";  return ;;
-      q|Q) echo "quit";  return ;;
-      x|X) echo "abort"; return ;;
+      *) _menu_tag_for_key "$key" && return ;;
     esac
   done
+}
+
+_menu_tag_for_key() {
+  local k="$1" i
+  case "$k" in H) k=h ;; Q) k=q ;; X) k=x ;; esac
+  [ "$k" = x ] && { echo "abort"; return 0; }
+  for i in "${!MENU_KEYS[@]}"; do
+    [ "${MENU_KEYS[$i]}" = "$k" ] && { echo "${MENU_TAGS[$i]}"; return 0; }
+  done
+  return 1
 }
 
 line_read_choice() {
   local raw
   read -r -p "$(printf '%s❯%s ' "$C_CYAN" "$C_RESET")" raw
   case "${raw:-}" in
-    1)   echo "time_series" ;;
-    2)   echo "one_time" ;;
-    3)   echo "security" ;;
-    4)   echo "schema_audit" ;;
-    5)   echo "server_info" ;;
-    6)   echo "recent_runs" ;;
-    7)   echo "reconnect" ;;
-    8)   echo "end_finalize" ;;
-    9)   echo "add_source" ;;
-    h|H) echo "help" ;;
-    q|Q|"") echo "quit" ;;
-    x|X) echo "abort" ;;
-    *)   echo "unknown:$raw" ;;
+    "") echo "quit" ;;
+    *)  _menu_tag_for_key "$raw" || echo "unknown:$raw" ;;
   esac
 }
 
@@ -5141,12 +4950,12 @@ show_recent_runs() {
         "$(_fmt_seconds_short "$_elapsed")" \
         "$(_fmt_seconds_short "$_remaining")" \
         "$pair_pid"
-      printf '       %s→ [8] End collector triggers snap 2 + bundle now.%s\n\n' "$C_DIM" "$C_RESET"
+      printf '       %s→ [6] Finish takes snap 2 and builds the bundle now.%s\n\n' "$C_DIM" "$C_RESET"
     elif [ "$pair_mode" = "pair" ] && [ -d "$dir/snap1" ] && [ -z "$one_done" ]; then
       printf '  %s⚠%s  One-time bundle    %s(pair recovery needed)%s\n' \
         "$C_YELLOW" "$C_RESET" "$C_YELLOW" "$C_RESET"
       printf '       snap 1 captured: %s\n' "$(_fmt_local_ts "${pair_snap1_at:-}")"
-      printf '       background scheduler died — take snap 2 via [2] or finalize via [8]\n\n'
+      printf '       background scheduler died — take snap 2 via [2] or finalize via [6]\n\n'
     elif [ -n "$LAST_ONESHOT_BUNDLE" ]; then
       printf '  %s●%s  Session bundle\n' "$C_GREEN" "$C_RESET"
       printf '       %s\n' "${LAST_ONESHOT_BUNDLE##*/}"
@@ -5183,7 +4992,7 @@ show_recent_runs() {
                _list_pending_loose 'mysql_global_variables_*.json' "$dir"; \
                _list_pending_loose 'mysql_checks_*.json' "$dir"; \
                _list_pending_loose 'mysql_innodb_engine_*.json' "$dir")
-      printf '       %s→ [8] End collector will tarball these into a bundle.%s\n\n' "$C_DIM" "$C_RESET"
+      printf '       %s→ [6] Finish will tarball these into a bundle.%s\n\n' "$C_DIM" "$C_RESET"
     else
       printf '  %s○%s  One-time bundle    %snot run yet%s\n\n' "$C_DIM" "$C_RESET" "$C_DIM" "$C_RESET"
     fi
@@ -5203,7 +5012,7 @@ show_recent_runs() {
       for _f in "$dir"/mysql_global_status_*time_series*.ndjson "$dir"/mysql_global_status_*time_series*.ndjson.gz; do
         [ -f "$_f" ] && printf '       %s%s%s\n' "$C_DIM" "${_f##*/}" "$C_RESET"
       done
-      printf '       %s→ [8] End collector will gzip + tarball this into a bundle.%s\n\n' "$C_DIM" "$C_RESET"
+      printf '       %s→ [6] Finish will gzip + tarball this into a bundle.%s\n\n' "$C_DIM" "$C_RESET"
     else
       printf '  %s○%s  Time-series bundle  %snot run yet%s\n\n' "$C_DIM" "$C_RESET" "$C_DIM" "$C_RESET"
     fi
@@ -5304,16 +5113,7 @@ ask_about_active_run() {
       ;;
     s | S)
       printf '\n  %s→ stopping sampler%s  pid %s\n' "$C_YELLOW" "$C_RESET" "$ACTIVE_PID" >&2
-      collector_pid "$ACTIVE_PID" && kill -TERM "$ACTIVE_PID" 2>/dev/null || true
-      local i
-      for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do
-        kill -0 "$ACTIVE_PID" 2>/dev/null || break
-        sleep 1
-      done
-      if kill -0 "$ACTIVE_PID" 2>/dev/null; then
-        printf '  %s! process still alive after 15s; force-killing%s\n' "$C_YELLOW" "$C_RESET" >&2
-        kill_sampler_hard "$ACTIVE_PID"
-      fi
+      _stop_sampler "$ACTIVE_PID"
       [ -f "$ACTIVE_PIDFILE" ] && rm -f "$ACTIVE_PIDFILE"
 
       local bundle="" out_dir="${OUTPUT_DIR:-$PWD}"
@@ -5413,18 +5213,9 @@ confirm_rerun() {
       ;;
     time_series)
       [ -n "$LAST_TIMESERIES_TS" ] || return 0
-      printf '\n  %s↻%s A time-series bundle from %s%s%s is already here.\n' \
-        "$C_YELLOW" "$C_RESET" "$C_BOLD" "$LAST_TIMESERIES_TS" "$C_RESET" >&2
-      printf '    A new run removes it and creates a new bundle.\n' >&2
-      local choice
-      read -r -p "  Continue? [y/N]: " choice
-      case "${choice:-N}" in
-        y|Y|yes|Yes|YES)
-          RERUN_PENDING=2
-          return 0
-          ;;
-        *) printf '  %s(cancelled)%s\n' "$C_DIM" "$C_RESET" >&2; return 1 ;;
-      esac
+      RERUN_NOTE="A time-series bundle from $LAST_TIMESERIES_TS is already here. A new run removes it and creates a new bundle."
+      RERUN_PENDING=2
+      return 0
       ;;
   esac
   return 0
@@ -5600,7 +5391,7 @@ prompt_pair_duration() {
     printf '%s┃%s  the chosen wait to take snap 2 and finalize the bundle.\n' "$C_CYAN" "$C_RESET"
     printf '%s┃%s\n' "$C_CYAN" "$C_RESET"
     printf '%s┃%s  Quit anytime — the background process keeps running.\n' "$C_CYAN" "$C_RESET"
-    printf '%s┃%s  Re-attach to take snap 2 early via [2] or to finalize via [8].\n' "$C_CYAN" "$C_RESET"
+    printf '%s┃%s  Re-attach to take snap 2 early via [2] or to finalize via [6].\n' "$C_CYAN" "$C_RESET"
     printf '%s┃%s\n' "$C_CYAN" "$C_RESET"
     printf '%s┃%s  Wait between snaps  (default 24h · range %s – 7d)\n' "$C_CYAN" "$C_RESET" "$min_label"
     printf '%s┃%s\n' "$C_CYAN" "$C_RESET"
@@ -5653,7 +5444,6 @@ prompt_pair_inflight_action() {
     fi
     printf '%s┃%s\n' "$C_CYAN" "$C_RESET"
     printf '%s┃%s    [c]  cancel — back to main menu, bg keeps running (default)\n' "$C_CYAN" "$C_RESET"
-    printf '%s┃%s    [w]  wait — exit menu, bg keeps running (re-attach later)\n' "$C_CYAN" "$C_RESET"
     printf '%s┃%s    [y]  take snap 2 now — SHORT-CUTS the planned wait; bundle ready\n' "$C_CYAN" "$C_RESET"
     printf '%s┃%s    [r]  restart — discard snap 1, take a fresh snap 1 (loses planned wait)\n' "$C_CYAN" "$C_RESET"
     printf '%s┗%s┛%s\n' "$C_CYAN" "$RULE" "$C_RESET"
@@ -5662,7 +5452,6 @@ prompt_pair_inflight_action() {
   read -r -p "  Choice [c]: " ans
   case "${ans:-c}" in
     y|Y|yes|Yes|YES) echo "take_now" ;;
-    w|W) echo "wait_quit" ;;
     r|R) echo "restart" ;;
     c|C|*) echo "cancel" ;;
   esac
@@ -5670,6 +5459,7 @@ prompt_pair_inflight_action() {
 
 prompt_pair_early_finalize_confirm() {
   state_init "${OUTPUT_DIR:-$PWD}" 2>/dev/null || true
+  local dead=0; [ "${1:-}" = dead ] && dead=1
   local snap1_at duration_sec
   snap1_at="$(state_get one_time_first_snap_at)"
   duration_sec="$(state_get one_time_pair_duration_sec)"
@@ -5685,15 +5475,25 @@ prompt_pair_early_finalize_confirm() {
   [ "$delta_sec" -lt "$min_recommended" ] && below_recommended=1
   {
     printf '\n%s┏%s┓%s\n' "$C_YELLOW" "$RULE" "$C_RESET"
-    printf '%s┃%s  %s⚠ Paired one-time check is mid-flight%s\n' \
-      "$C_YELLOW" "$C_RESET" "$C_BOLD" "$C_RESET"
+    if [ "$dead" = 1 ]; then
+      printf '%s┃%s  %s⚠ Paired one-time check — background scheduler died%s\n' \
+        "$C_YELLOW" "$C_RESET" "$C_BOLD" "$C_RESET"
+    else
+      printf '%s┃%s  %s⚠ Paired one-time check is mid-flight%s\n' \
+        "$C_YELLOW" "$C_RESET" "$C_BOLD" "$C_RESET"
+    fi
     printf '%s┃%s\n' "$C_YELLOW" "$C_RESET"
     printf '%s┃%s  Snap 1 captured:   %s   (%s ago)\n' \
       "$C_YELLOW" "$C_RESET" "$(_fmt_local_ts "${snap1_at:-}")" "$(_fmt_seconds_short "$delta_sec")"
-    printf '%s┃%s  Snap 2 scheduled:  in %s   (planned wait %s)\n' \
-      "$C_YELLOW" "$C_RESET" \
-      "$(_fmt_seconds_short "$remaining")" \
-      "$(_fmt_seconds_short "${duration_sec:-86400}")"
+    if [ "$dead" = 1 ]; then
+      printf '%s┃%s  Snap 2:            not taken — the scheduler is gone   (planned wait %s)\n' \
+        "$C_YELLOW" "$C_RESET" "$(_fmt_seconds_short "${duration_sec:-86400}")"
+    else
+      printf '%s┃%s  Snap 2 scheduled:  in %s   (planned wait %s)\n' \
+        "$C_YELLOW" "$C_RESET" \
+        "$(_fmt_seconds_short "$remaining")" \
+        "$(_fmt_seconds_short "${duration_sec:-86400}")"
+    fi
     printf '%s┃%s\n' "$C_YELLOW" "$C_RESET"
     printf '%s┃%s  Finalizing NOW takes snap 2 immediately and abandons the\n' "$C_YELLOW" "$C_RESET"
     printf '%s┃%s  planned wait. The snap1→snap2 delta drives the rate-based\n' "$C_YELLOW" "$C_RESET"
@@ -5755,9 +5555,6 @@ handle_oneshot_action() {
     local act; act=$(prompt_pair_inflight_action)
     case "$act" in
       take_now)  pair_finalize_now ;;
-      wait_quit) printf '  %s(pair bg still running — exiting menu; bundle finalizes auto)%s\n' \
-                   "$C_DIM" "$C_RESET" >&2
-                 return 3 ;;
       restart)
         printf '  %skilling bg scheduler + discarding snap 1...%s\n' \
           "$C_DIM" "$C_RESET" >&2
@@ -5837,6 +5634,7 @@ prompt_timeseries_config() {
   parse_duration "$DURATION_RAW" >/dev/null || return 1
 
   printf '  %sOutput dir:%s      %s\n' "$C_DIM" "$C_RESET" "${OUTPUT_DIR:-./}" >&2
+  [ -n "${RERUN_NOTE:-}" ] && printf '  %s↻ %s%s\n' "$C_YELLOW" "$RERUN_NOTE" "$C_RESET" >&2
 
   read -r -p "  Confirm and start? [Y/n]: " confirm || { echo >&2; confirm=n; }
   case "${confirm:-Y}" in
@@ -5852,26 +5650,6 @@ add_another_source() {
     return 1
   fi
   _invalidate_sources_cache
-
-  {
-    printf '\n%s┏%s┓%s\n' "$C_CYAN" "$RULE" "$C_RESET"
-    printf '%s┃%s  %sAdding another source%s\n' "$C_CYAN" "$C_RESET" "$C_BOLD" "$C_RESET"
-    printf '%s┃%s  The previous source keeps running in its own subdir;\n' "$C_CYAN" "$C_RESET"
-    printf '%s┃%s  any background sampler there continues unaffected.\n' "$C_CYAN" "$C_RESET"
-    printf '%s┃%s  This menu will switch focus to the new target.\n' "$C_CYAN" "$C_RESET"
-    printf '%s┃%s\n'                                                      "$C_CYAN" "$C_RESET"
-    printf '%s┃%s    [y]  yes, continue to the connection wizard\n'        "$C_CYAN" "$C_RESET"
-    printf '%s┃%s    [c]  cancel — back to main menu\n'                    "$C_CYAN" "$C_RESET"
-    printf '%s┗%s┛%s\n' "$C_CYAN" "$RULE" "$C_RESET"
-  } >&2
-  local ans
-  while true; do
-    read -r -p "  Choice [y]: " ans || { echo >&2; ans=c; }
-    case "${ans:-y}" in
-      y|Y|yes|Yes|YES) break ;;
-      c|C) printf '  %s(cancelled — back to main menu)%s\n' "$C_DIM" "$C_RESET" >&2; return 2 ;;
-    esac
-  done
 
   printf '\n%sOutput%s\n' "$C_BOLD" "$C_RESET" >&2
   local _default_root
@@ -5898,59 +5676,9 @@ add_another_source() {
     [ "$_root_new" = 1 ] && SESSION_CREATED_ROOTS="${SESSION_CREATED_ROOTS}${_new_root}"$'\n'
   fi
 
-  local _save_OUTPUT_ROOT="${OUTPUT_ROOT:-}"
-  local _save_OUTPUT_DIR="${OUTPUT_DIR:-}"
-  local _save_HOSTNAME_FILE="${HOSTNAME_FILE:-}"
-  local _save_HOSTNAME_S="${HOSTNAME_S:-}"
-  local _save_SERVER_VERSION="${SERVER_VERSION:-}"
-  local _save_STATE_FILE="${STATE_FILE:-}"
-  local _save_CRED_DIR="${CRED_DIR:-}"
-  local _save_CONN_DEFAULTS_FILE="${CONN_DEFAULTS_FILE:-}"
-  local _save_CONN_LOGIN_PATH="${CONN_LOGIN_PATH:-}"
-  local _save_CONN_HOST="${CONN_HOST:-}"
-  local _save_CONN_PORT="${CONN_PORT:-}"
-  local _save_CONN_SOCKET="${CONN_SOCKET:-}"
-  local _save_CONN_USER="${CONN_USER:-}"
-  local _save_CONN_SSL_MODE="${CONN_SSL_MODE:-}"
-  local _save_CONN_SSL_CA="${CONN_SSL_CA:-}"
-  local _save_CONN_SSL_CERT="${CONN_SSL_CERT:-}"
-  local _save_CONN_SSL_KEY="${CONN_SSL_KEY:-}"
+  _snapshot_target
 
-  _rollback_add_source() {
-    if [ -n "${CRED_DIR:-}" ] && [ "$CRED_DIR" != "$_save_CRED_DIR" ] \
-       && [ -d "$CRED_DIR" ]; then
-      rm -rf "$CRED_DIR"
-    fi
-    OUTPUT_ROOT="$_save_OUTPUT_ROOT"
-    OUTPUT_DIR="$_save_OUTPUT_DIR"
-    HOSTNAME_FILE="$_save_HOSTNAME_FILE"
-    HOSTNAME_S="$_save_HOSTNAME_S"
-    SERVER_VERSION="$_save_SERVER_VERSION"
-    STATE_FILE="$_save_STATE_FILE"
-    CRED_DIR="$_save_CRED_DIR"
-    CONN_DEFAULTS_FILE="$_save_CONN_DEFAULTS_FILE"
-    CONN_LOGIN_PATH="$_save_CONN_LOGIN_PATH"
-    CONN_HOST="$_save_CONN_HOST"
-    CONN_PORT="$_save_CONN_PORT"
-    CONN_SOCKET="$_save_CONN_SOCKET"
-    CONN_USER="$_save_CONN_USER"
-    CONN_SSL_MODE="$_save_CONN_SSL_MODE"
-    CONN_SSL_CA="$_save_CONN_SSL_CA"
-    CONN_SSL_CERT="$_save_CONN_SSL_CERT"
-    CONN_SSL_KEY="$_save_CONN_SSL_KEY"
-  }
-
-  CONN_DEFAULTS_FILE=""
-  CONN_LOGIN_PATH=""
-  CONN_HOST=""
-  CONN_PORT=""
-  CONN_SOCKET=""
-  CONN_USER=""
-  CONN_SSL_MODE=""
-  CONN_SSL_CA=""
-  CONN_SSL_CERT=""
-  CONN_SSL_KEY=""
-  CRED_DIR=""
+  _clear_connection
   OUTPUT_ROOT="$_new_root"
   OUTPUT_DIR=""
   HOSTNAME_FILE=""
@@ -5958,17 +5686,21 @@ add_another_source() {
   printf '  %s✓%s output root: %s\n' "$C_GREEN" "$C_RESET" "$OUTPUT_ROOT" >&2
 
   if ! connection_wizard; then
-    _rollback_add_source
+    _restore_target
     printf '%swizard failed — reverted to previous source%s\n' "$C_RED" "$C_RESET" >&2
     return 1
   fi
   hydrate_conn_host_from_defaults
   if ! run_capability_probe; then
-    _rollback_add_source
+    _restore_target
     printf '%scould not connect — reverted to previous source%s\n' "$C_RED" "$C_RESET" >&2
     return 1
   fi
-  preflight_check || true
+  if ! preflight_check; then
+    _restore_target
+    printf '%sunsupported server — reverted to previous source%s\n' "$C_RED" "$C_RESET" >&2
+    return 1
+  fi
 
   local _existing_dir="$OUTPUT_ROOT/${HOSTNAME_FILE:-}"
   if [ -n "${HOSTNAME_FILE:-}" ] && [ -d "$_existing_dir" ]; then
@@ -5990,7 +5722,7 @@ add_another_source() {
       case "${_dup_ans:-N}" in
         y|Y|yes|Yes|YES) ;;
         *)
-          _rollback_add_source
+          _restore_target
           printf '  %s(cancelled — reverted to previous source)%s\n' "$C_DIM" "$C_RESET" >&2
           return 2
           ;;
@@ -5999,15 +5731,15 @@ add_another_source() {
   fi
 
   if ! apply_source_subdir; then
-    _rollback_add_source
+    _restore_target
     printf '%scould not set up new source subdir — reverted to previous source%s\n' \
       "$C_RED" "$C_RESET" >&2
     return 1
   fi
 
-  if [ -n "$_save_CRED_DIR" ] && [ -d "$_save_CRED_DIR" ] \
-     && [ "$_save_CRED_DIR" != "${CRED_DIR:-}" ]; then
-    rm -rf "$_save_CRED_DIR"
+  if [ -n "${_SNAP_CRED_DIR:-}" ] && [ -d "$_SNAP_CRED_DIR" ] \
+     && [ "$_SNAP_CRED_DIR" != "${CRED_DIR:-}" ]; then
+    rm -rf "$_SNAP_CRED_DIR"
   fi
 
   _persist_connection_state
@@ -6096,21 +5828,14 @@ abort_collector() {
   _ABORT_BUNDLES=()
   _ABORT_PENDING=()
   _abort_finalize_all() {
-    local d b
+    local d
     while IFS= read -r d; do
       [ -d "$d" ] || continue
       _source_has_finalize_work "$d" || continue
-      FINALIZE_LAST_BUNDLE=""; FINALIZE_LAST_SESSION_BUNDLE=""; FINALIZE_LAST_TS_BUNDLE=""
       EMIT_FINALIZE_SUMMARY=0 QUIET_SEC_PROMPT=1 MC_RUN_FINALIZE_PROMPTS=0 \
         _finalize_one_source "$d" quiet || true
       [ -n "${FINALIZE_LAST_PENDING:-}" ] && _ABORT_PENDING+=("$FINALIZE_LAST_PENDING")
-      if [ -n "${FINALIZE_LAST_BUNDLE:-}" ] && [ -f "$FINALIZE_LAST_BUNDLE" ]; then
-        _ABORT_BUNDLES+=("$FINALIZE_LAST_BUNDLE")
-      else
-        for b in "${FINALIZE_LAST_SESSION_BUNDLE:-}" "${FINALIZE_LAST_TS_BUNDLE:-}"; do
-          [ -n "$b" ] && [ -f "$b" ] && _ABORT_BUNDLES+=("$b")
-        done
-      fi
+      _ABORT_BUNDLES+=(${FINALIZE_LAST_SHIP[@]+"${FINALIZE_LAST_SHIP[@]}"})
     done <<< "$_abort_dirs"
   }
   local _fin_log
@@ -6133,7 +5858,7 @@ abort_collector() {
     fi
     local _ap
     for _ap in ${_ABORT_PENDING[@]+"${_ABORT_PENDING[@]}"}; do
-      printf '  kept in %s — to bundle them, run:\n      %q --attach=%q\n    and pick [8]\n' "$_ap" "$SCRIPT_PATH" "$(cd "$_ap" 2>/dev/null && pwd || echo "$_ap")"
+      printf '  kept in %s — to bundle them, run:\n      %q --attach=%q\n    and pick [6]\n' "$_ap" "$SCRIPT_PATH" "$(cd "$_ap" 2>/dev/null && pwd || echo "$_ap")"
     done
     printf '\n'
   } >&2
@@ -6218,13 +5943,8 @@ run_security_audit() {
 }
 
 check_schema_grants() {
-  local current_user
-  current_user=$(mysql_query "SELECT CURRENT_USER();" 2>/dev/null | tr -d '\n\r' || true)
-  [ -z "$current_user" ] && current_user="<user>@<host>"
-  local grantee="$current_user"
-  case "$current_user" in
-    *@*) grantee="'${current_user%@*}'@'${current_user##*@}'" ;;
-  esac
+  local current_user grantee
+  _audit_identity
 
   local missing=() grants=() err v sys_denied=0 view_rights=0 exec_denied=0
   for v in schema_redundant_indexes schema_auto_increment_columns \
@@ -6286,27 +6006,7 @@ check_schema_grants() {
     return 0
   fi
 
-  {
-    printf '\n%s┏%s┓%s\n' "$C_RED" "$RULE" "$C_RESET"
-    printf '%s┃%s  %s⚠ Schema audit cannot proceed — missing grants%s\n' \
-      "$C_RED" "$C_RESET" "$C_BOLD" "$C_RESET"
-    printf '%s┃%s  Connected as: %s%s%s\n' \
-      "$C_RED" "$C_RESET" "$C_BOLD" "$current_user" "$C_RESET"
-    printf '%s┃%s\n' "$C_RED" "$C_RESET"
-    local m
-    for m in "${missing[@]}"; do
-      printf '%s┃%s    • %s\n' "$C_RED" "$C_RESET" "$m"
-    done
-    printf '%s┃%s\n' "$C_RED" "$C_RESET"
-    printf '%s┃%s  Run these GRANT statements as a privileged user, then retry:\n' \
-      "$C_RED" "$C_RESET"
-    printf '%s┃%s\n' "$C_RED" "$C_RESET"
-    local g
-    for g in "${grants[@]}"; do
-      printf '%s┃%s    %s%s%s\n' "$C_RED" "$C_RESET" "$C_GREEN" "$g" "$C_RESET"
-    done
-    printf '%s┗%s┛%s\n\n' "$C_RED" "$RULE" "$C_RESET"
-  } >&2
+  _missing_grants_box "Schema audit"
   return 1
 }
 
@@ -6377,18 +6077,12 @@ _schema_audit_prompt_timeout() {
     printf '%s┗%s┛%s\n' "$C_CYAN" "$RULE" "$C_RESET"
   } >&2
 
-  local picked
-  picked=$(_prompt_int_in_range "  Timeout [${default_to}]: " "$default_to" 30 1800)
-  case "$picked" in
-    c) echo "c"; return 0 ;;
-    *) echo "$picked"; return 0 ;;
-  esac
+  _prompt_int_in_range "  Timeout [${default_to}]: " "$default_to" 30 1800
 }
 
 _schema_audit_prompt_rerun() {
   local default_to="${1:-300}"
   local n="${#SCHEMA_AUDIT_QUERY_NAMES[@]}"
-  local i
   {
     printf '\n%s┏%s┓%s\n' "$C_CYAN" "$RULE" "$C_RESET"
     printf '%s┃%s  %sSchema audit  ·  re-run timed-out / skipped queries%s\n' \
@@ -6396,22 +6090,11 @@ _schema_audit_prompt_rerun() {
     printf '%s┃%s\n' "$C_CYAN" "$C_RESET"
     printf '%s┃%s  Already collected (%d/%d):\n' \
       "$C_CYAN" "$C_RESET" "$SCHEMA_AUDIT_OK_COUNT" "$n"
-    for i in "${!SCHEMA_AUDIT_QUERY_NAMES[@]}"; do
-      case "${SCHEMA_AUDIT_QUERY_STATUS[$i]}" in ok|reused) ;; *) continue ;; esac
-      printf '%s┃%s    [%d/%d]  %s\n' "$C_CYAN" "$C_RESET" \
-        "$((i + 1))" "$n" "${SCHEMA_AUDIT_QUERY_LABELS[$i]:-${SCHEMA_AUDIT_QUERY_NAMES[$i]}}"
-    done
+    _schema_audit_rows "$C_CYAN" ok reused
     local rerun_n=$((n - SCHEMA_AUDIT_OK_COUNT))
     printf '%s┃%s\n' "$C_CYAN" "$C_RESET"
     printf '%s┃%s  Will be re-run (%d):\n' "$C_CYAN" "$C_RESET" "$rerun_n"
-    for i in "${!SCHEMA_AUDIT_QUERY_NAMES[@]}"; do
-      case "${SCHEMA_AUDIT_QUERY_STATUS[$i]}" in
-        timeout|error|skipped) ;;
-        *) continue ;;
-      esac
-      printf '%s┃%s    [%d/%d]  %s\n' "$C_CYAN" "$C_RESET" \
-        "$((i + 1))" "$n" "${SCHEMA_AUDIT_QUERY_LABELS[$i]:-${SCHEMA_AUDIT_QUERY_NAMES[$i]}}"
-    done
+    _schema_audit_rows "$C_CYAN" timeout error skipped
     printf '%s┃%s\n' "$C_CYAN" "$C_RESET"
     printf '%s┃%s  Per-query timeout, in seconds  (default %s · range 30 – 1800)\n' \
       "$C_CYAN" "$C_RESET" "$default_to"
@@ -6422,12 +6105,7 @@ _schema_audit_prompt_rerun() {
     printf '%s┗%s┛%s\n' "$C_CYAN" "$RULE" "$C_RESET"
   } >&2
 
-  local picked
-  picked=$(_prompt_int_in_range "  Timeout [${default_to}]: " "$default_to" 30 1800)
-  case "$picked" in
-    c) echo "c"; return 0 ;;
-    *) echo "$picked"; return 0 ;;
-  esac
+  _prompt_int_in_range "  Timeout [${default_to}]: " "$default_to" 30 1800
 }
 
 run_schema_audit() {
@@ -6478,10 +6156,14 @@ run_schema_audit() {
   esac
   write_top_queries_json "$f_top" || true
 
-  local size size_bytes
+  _schema_audit_record "$out_dir" "$file" "$timeout_sec"
+  return 0
+}
+
+_schema_audit_record() {
+  local out_dir="$1" file="$2" timeout_sec="$3" size size_bytes
   size=$(file_size_human "$file")
   size_bytes=$(stat -f%z "$file" 2>/dev/null || stat -c%s "$file" 2>/dev/null || echo 0)
-
   state_init "$out_dir"
   state_set \
     "schema_audit_completed_at=$(now_iso)" \
@@ -6491,9 +6173,17 @@ run_schema_audit() {
     "schema_audit_timeout_count=${SCHEMA_AUDIT_TIMEOUT_COUNT:-0}" \
     "schema_audit_failed_checks=${SCHEMA_AUDIT_FAILED_LIST:-}" \
     "schema_audit_psoff_count=${SCHEMA_AUDIT_PSOFF_COUNT:-0}"
-
   _schema_audit_show_completion "$file" "$size" "$timeout_sec"
-  return 0
+}
+
+_schema_audit_rows() {
+  local color="$1" i n="${#SCHEMA_AUDIT_QUERY_NAMES[@]}"
+  shift
+  for i in "${!SCHEMA_AUDIT_QUERY_NAMES[@]}"; do
+    case " $* " in *" ${SCHEMA_AUDIT_QUERY_STATUS[$i]} "*) ;; *) continue ;; esac
+    printf '%s┃%s    [%d/%d]  %s\n' "$color" "$C_RESET" \
+      "$((i + 1))" "$n" "${SCHEMA_AUDIT_QUERY_LABELS[$i]:-${SCHEMA_AUDIT_QUERY_NAMES[$i]}}"
+  done
 }
 
 _schema_audit_show_completion() {
@@ -6527,30 +6217,15 @@ _schema_audit_show_completion() {
     printf '%s┃%s\n' "$C_YELLOW" "$C_RESET"
     if [ "$SCHEMA_AUDIT_TIMEOUT_COUNT" -gt 0 ]; then
       printf '%s┃%s  Timed out at %s s:\n' "$C_YELLOW" "$C_RESET" "$prev_timeout"
-      local i
-      for i in "${!SCHEMA_AUDIT_QUERY_NAMES[@]}"; do
-        [ "${SCHEMA_AUDIT_QUERY_STATUS[$i]}" = "timeout" ] || continue
-        printf '%s┃%s    [%d/%d]  %s\n' "$C_YELLOW" "$C_RESET" \
-          "$((i + 1))" "$n" "${SCHEMA_AUDIT_QUERY_LABELS[$i]:-${SCHEMA_AUDIT_QUERY_NAMES[$i]}}"
-      done
+      _schema_audit_rows "$C_YELLOW" timeout
     fi
     if [ "$SCHEMA_AUDIT_ERROR_COUNT" -gt 0 ]; then
       printf '%s┃%s  Errored (non-timeout):\n' "$C_YELLOW" "$C_RESET"
-      local i
-      for i in "${!SCHEMA_AUDIT_QUERY_NAMES[@]}"; do
-        [ "${SCHEMA_AUDIT_QUERY_STATUS[$i]}" = "error" ] || continue
-        printf '%s┃%s    [%d/%d]  %s\n' "$C_YELLOW" "$C_RESET" \
-          "$((i + 1))" "$n" "${SCHEMA_AUDIT_QUERY_LABELS[$i]:-${SCHEMA_AUDIT_QUERY_NAMES[$i]}}"
-      done
+      _schema_audit_rows "$C_YELLOW" error
     fi
     if [ "${SCHEMA_AUDIT_SKIPPED_COUNT:-0}" -gt 0 ]; then
       printf '%s┃%s  Skipped (Ctrl-C):\n' "$C_YELLOW" "$C_RESET"
-      local i
-      for i in "${!SCHEMA_AUDIT_QUERY_NAMES[@]}"; do
-        [ "${SCHEMA_AUDIT_QUERY_STATUS[$i]}" = "skipped" ] || continue
-        printf '%s┃%s    [%d/%d]  %s\n' "$C_YELLOW" "$C_RESET" \
-          "$((i + 1))" "$n" "${SCHEMA_AUDIT_QUERY_LABELS[$i]:-${SCHEMA_AUDIT_QUERY_NAMES[$i]}}"
-      done
+      _schema_audit_rows "$C_YELLOW" skipped
     fi
     printf '%s┃%s\n' "$C_YELLOW" "$C_RESET"
     printf '%s┃%s  The report will show "not collected — query timeout" for these.\n' "$C_YELLOW" "$C_RESET"
@@ -6635,19 +6310,7 @@ _schema_audit_show_completion() {
             printf '\n  %s✗ schema audit failed%s\n' "$C_RED" "$C_RESET" >&2
             return 1
           fi
-          local size2 size_bytes2
-          size2=$(file_size_human "$file2")
-          size_bytes2=$(stat -f%z "$file2" 2>/dev/null || stat -c%s "$file2" 2>/dev/null || echo 0)
-          state_init "$out_dir2"
-          state_set \
-            "schema_audit_completed_at=$(now_iso)" \
-            "schema_audit_size_bytes=$size_bytes2" \
-            "schema_audit_timeout_sec=$picked" \
-            "schema_audit_ok_count=${SCHEMA_AUDIT_OK_COUNT:-0}" \
-            "schema_audit_timeout_count=${SCHEMA_AUDIT_TIMEOUT_COUNT:-0}" \
-            "schema_audit_failed_checks=${SCHEMA_AUDIT_FAILED_LIST:-}" \
-            "schema_audit_psoff_count=${SCHEMA_AUDIT_PSOFF_COUNT:-0}"
-          _schema_audit_show_completion "$file2" "$size2" "$picked"
+          _schema_audit_record "$out_dir2" "$file2" "$picked"
           return $?
           ;;
       esac
@@ -6668,6 +6331,34 @@ _restore_target() {
   for v in $_SNAP_VARS; do eval "$v=\"\${_SNAP_$v:-}\""; done
   [ -n "${OUTPUT_DIR:-}" ] && state_init "$OUTPUT_DIR" 2>/dev/null || true
 }
+_clear_connection() {
+  CRED_DIR=""; CONN_DEFAULTS_FILE=""; CONN_LOGIN_PATH=""; CONN_HOST=""; CONN_PORT=""
+  CONN_SOCKET=""; CONN_USER=""; CONN_SSL_MODE=""; CONN_SSL_CA=""; CONN_SSL_CERT=""; CONN_SSL_KEY=""
+}
+
+prompt_audits_choice() {
+  local sec="${STATE_SECURITY_COMPLETED_AT:-}" sch="${STATE_SCHEMA_AUDIT_COMPLETED_AT:-}" ans
+  {
+    printf '\n%s┏%s┓%s\n' "$C_CYAN" "$RULE" "$C_RESET"
+    printf '%s┃%s  %sAudits%s\n' "$C_CYAN" "$C_RESET" "$C_BOLD" "$C_RESET"
+    printf '%s┃%s\n' "$C_CYAN" "$C_RESET"
+    printf '%s┃%s  Security  %s\n' "$C_CYAN" "$C_RESET" "${sec:+last run $(_fmt_local_ts "$sec")}${sec:-not run yet}"
+    printf '%s┃%s  Schema    %s\n' "$C_CYAN" "$C_RESET" "${sch:+last run $(_fmt_local_ts "$sch")}${sch:-not run yet}"
+    printf '%s┃%s\n' "$C_CYAN" "$C_RESET"
+    printf '%s┃%s    [a]  both, security first (default)\n' "$C_CYAN" "$C_RESET"
+    printf '%s┃%s    [1]  security audit only\n' "$C_CYAN" "$C_RESET"
+    printf '%s┃%s    [2]  schema audit only\n' "$C_CYAN" "$C_RESET"
+    printf '%s┃%s    [c]  cancel — back to main menu\n' "$C_CYAN" "$C_RESET"
+    printf '%s┗%s┛%s\n' "$C_CYAN" "$RULE" "$C_RESET"
+  } >&2
+  read -r -p "  Choice [a]: " ans || { echo >&2; ans=c; }
+  case "${ans:-a}" in
+    a|A) echo "both" ;;
+    1)   echo "security" ;;
+    2)   echo "schema" ;;
+    *)   printf '  %s(cancelled)%s\n' "$C_DIM" "$C_RESET" >&2; echo "cancel" ;;
+  esac
+}
 
 interactive_menu() {
   DEFER_BUNDLE=1
@@ -6687,7 +6378,7 @@ interactive_menu() {
         if [ -n "${TS_SAMPLER_PID:-}" ]; then
           printf '\n  %sOne-time health checks are not available while time-series sampling runs (pid %s).%s\n' \
             "$C_YELLOW" "$TS_SAMPLER_PID" "$C_RESET" >&2
-          printf '  Wait for the sampler to finish, or end it with [8].\n' >&2
+          printf '  Wait for the sampler to finish, or end it with [6].\n' >&2
           press_enter
           continue
         fi
@@ -6700,27 +6391,25 @@ interactive_menu() {
         fi
         local _oa_rc=0
         handle_oneshot_action || _oa_rc=$?
-        case "$_oa_rc" in
-          2) ;;
-          3) print_reattach_hint "${OUTPUT_DIR:-$PWD}" "$(state_get one_time_pair_pid)"
-             return 0 ;;
-          *) press_enter ;;
-        esac
+        [ "$_oa_rc" -eq 2 ] || press_enter
         ;;
-      security)
+      audits)
+        local _aud _rc=0
+        _aud=$(prompt_audits_choice)
+        [ "$_aud" = "cancel" ] && continue
         echo "" >&2
-        run_security_audit || printf '%s(security audit not completed)%s\n' "$C_YELLOW" "$C_RESET" >&2
+        if [ "$_aud" != "schema" ]; then
+          run_security_audit || printf '%s(security audit not completed)%s\n' "$C_YELLOW" "$C_RESET" >&2
+        fi
+        if [ "$_aud" != "security" ]; then
+          run_schema_audit || _rc=$?
+          case "$_rc" in
+            0|2|3) ;;
+            *) printf '%s(schema audit not completed)%s\n' "$C_YELLOW" "$C_RESET" >&2 ;;
+          esac
+        fi
+        [ "$_aud" = "schema" ] && [ "$_rc" -ge 2 ] && continue
         press_enter
-        ;;
-      schema_audit)
-        local _rc=0
-        run_schema_audit || _rc=$?
-        case "$_rc" in
-          2|3) : ;;
-          0)   press_enter ;;
-          *)   printf '%s(schema audit not completed)%s\n' "$C_YELLOW" "$C_RESET" >&2
-               press_enter ;;
-        esac
         ;;
       abort)
         populate_menu_metadata
@@ -6785,12 +6474,8 @@ interactive_menu() {
         fi
         confirm_rerun time_series || continue
         if prompt_timeseries_config; then
-          local interval_sec
-          interval_sec=$(parse_interval "${INTERVAL_RAW:-$DEFAULT_INTERVAL}") || { echo "(invalid interval)" >&2; continue; }
-          parse_duration "${DURATION_RAW:-}" >/dev/null || { echo "(invalid duration)" >&2; continue; }
           if launch_background_sampler "$INTERVAL_RAW" "$DURATION_RAW"; then
             _apply_rerun_removal
-            :
           else
             printf '%s(failed to start background sampler)%s\n' "$C_RED" "$C_RESET" >&2
           fi
@@ -6799,15 +6484,12 @@ interactive_menu() {
           echo "(cancelled)" >&2
         fi
         ;;
-      server_info)
+      status)
         show_server_info
-        press_enter
-        ;;
-      recent_runs)
         show_recent_runs
         press_enter
         ;;
-      reconnect)
+      targets)
         local _r_sources=() _r_src
         while IFS= read -r _r_src; do
           [ -z "$_r_src" ] && continue
@@ -6857,9 +6539,9 @@ interactive_menu() {
 
           {
             printf '\n%s┏%s┓%s\n' "$C_CYAN" "$RULE" "$C_RESET"
-            printf '%s┃%s  %sReconnect / switch target%s\n' "$C_CYAN" "$C_RESET" "$C_BOLD" "$C_RESET"
+            printf '%s┃%s  %sTargets%s\n' "$C_CYAN" "$C_RESET" "$C_BOLD" "$C_RESET"
             printf '%s┃%s\n' "$C_CYAN" "$C_RESET"
-            printf '%s┃%s  Saved sessions:\n' "$C_CYAN" "$C_RESET"
+            printf '%s┃%s  Saved sessions — type a number to switch:\n' "$C_CYAN" "$C_RESET"
             local _r_i _r_sf _r_host _r_user _r_age _r_mt _r_work _r_hosts="" _r_w=0
             for _r_i in "${!_r_sources[@]}"; do
               _r_sf="${_r_sources[$_r_i]}/.collector_state.json"
@@ -6896,35 +6578,47 @@ interactive_menu() {
               fi
             done
             printf '%s┃%s\n' "$C_CYAN" "$C_RESET"
-            printf '%s┃%s  Or:\n' "$C_CYAN" "$C_RESET"
-            printf '%s┃%s    [n]  connect to a new target (wizard)\n' "$C_CYAN" "$C_RESET"
-            printf '%s┃%s    [c]  cancel\n' "$C_CYAN" "$C_RESET"
-            printf '%s┗%s┛%s\n' "$C_CYAN" "$RULE" "$C_RESET"
           } >&2
-
-          local _r_pick
-          read -r -p "  Pick: " _r_pick || true
-          case "${_r_pick:-c}" in
-            c|C|"")
-              printf '  %s(cancelled)%s\n' "$C_DIM" "$C_RESET" >&2
-              continue
-              ;;
-            n|N)
-              ;;
-            *)
-              if ! printf '%s' "$_r_pick" | grep -Eq '^[0-9]+$'; then
-                printf '  %s(unrecognized — try a number from the list, [n], or [c])%s\n' "$C_YELLOW" "$C_RESET" >&2
-                continue
-              fi
-              if [ "$_r_pick" -lt 1 ] || [ "$_r_pick" -gt "${#_r_sources[@]}" ]; then
-                printf '  %s(out of range)%s\n' "$C_YELLOW" "$C_RESET" >&2
-                continue
-              fi
-              _apply_source_switch "${_r_sources[$((10#$_r_pick - 1))]}" || true
-              continue
-              ;;
-          esac
+        else
+          {
+            printf '\n%s┏%s┓%s\n' "$C_CYAN" "$RULE" "$C_RESET"
+            printf '%s┃%s  %sTargets%s\n' "$C_CYAN" "$C_RESET" "$C_BOLD" "$C_RESET"
+            printf '%s┃%s\n' "$C_CYAN" "$C_RESET"
+          } >&2
         fi
+        {
+          printf '%s┃%s    [n]  connect to a new target — this one keeps running\n' "$C_CYAN" "$C_RESET"
+          printf '%s┃%s    [f]  finish this target (build its bundle), then connect to a new one\n' "$C_CYAN" "$C_RESET"
+          printf '%s┃%s    [c]  cancel\n' "$C_CYAN" "$C_RESET"
+          printf '%s┗%s┛%s\n' "$C_CYAN" "$RULE" "$C_RESET"
+        } >&2
+        local _r_pick
+        read -r -p "  Pick: " _r_pick || true
+        case "${_r_pick:-c}" in
+          c|C)
+            printf '  %s(cancelled)%s\n' "$C_DIM" "$C_RESET" >&2
+            continue
+            ;;
+          n|N)
+            local _aas_rc=0
+            add_another_source || _aas_rc=$?
+            [ "$_aas_rc" -eq 2 ] || press_enter
+            continue
+            ;;
+          f|F) ;;
+          *)
+            if ! printf '%s' "$_r_pick" | grep -Eq '^[0-9]+$'; then
+              printf '  %s(unrecognized — type a number from the list, [n], [f] or [c])%s\n' "$C_YELLOW" "$C_RESET" >&2
+              continue
+            fi
+            if [ "$_r_pick" -lt 1 ] || [ "$_r_pick" -gt "${#_r_sources[@]}" ] || [ "${#_r_sources[@]}" -lt 2 ]; then
+              printf '  %s(out of range)%s\n' "$C_YELLOW" "$C_RESET" >&2
+              continue
+            fi
+            _apply_source_switch "${_r_sources[$((10#$_r_pick - 1))]}" || true
+            continue
+            ;;
+        esac
         scan_output_dir
         state_init "${OUTPUT_DIR:-$PWD}" 2>/dev/null || true
         local _sw_pair_pid
@@ -6992,16 +6686,7 @@ interactive_menu() {
           if [ -n "$target_pid" ]; then
             if collector_pid "$target_pid"; then
               printf '\n  %s→ stopping sampler%s  pid %s\n' "$C_YELLOW" "$C_RESET" "$target_pid" >&2
-              kill -TERM "$target_pid" 2>/dev/null || true
-              local i
-              for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do
-                kill -0 "$target_pid" 2>/dev/null || break
-                sleep 1
-              done
-              if kill -0 "$target_pid" 2>/dev/null; then
-                printf '  %s! still alive after 15s — force-killing%s\n' "$C_YELLOW" "$C_RESET" >&2
-                kill_sampler_hard "$target_pid"
-              fi
+              _stop_sampler "$target_pid"
               printf '  %s✓ sampler stopped; bundle saved%s\n' "$C_GREEN" "$C_RESET" >&2
             else
               printf '\n  %s✓ sampler had already completed; bundle is on disk%s\n' "$C_GREEN" "$C_RESET" >&2
@@ -7012,10 +6697,7 @@ interactive_menu() {
         fi
 
         _snapshot_target
-        CRED_DIR=""
-        CONN_DEFAULTS_FILE=""; CONN_LOGIN_PATH=""; CONN_HOST=""; CONN_PORT=""
-        CONN_SOCKET=""; CONN_USER=""; CONN_SSL_MODE=""; CONN_SSL_CA=""
-        CONN_SSL_CERT=""; CONN_SSL_KEY=""
+        _clear_connection
         OUTPUT_ROOT=""
         OUTPUT_DIR=""
         connection_wizard || { _restore_target; printf '%swizard failed; staying connected to prior target%s\n' "$C_RED" "$C_RESET" >&2; continue; }
@@ -7025,7 +6707,7 @@ interactive_menu() {
           printf '%scould not connect — staying connected to prior target%s\n' "$C_RED" "$C_RESET" >&2
           continue
         fi
-        preflight_check || true
+        preflight_check || { _restore_target; printf '%sunsupported server — staying connected to prior target%s\n' "$C_RED" "$C_RESET" >&2; continue; }
         prompt_output_dir || { _restore_target; printf '%soutput-dir setup failed — staying connected to prior target%s\n' "$C_RED" "$C_RESET" >&2; continue; }
         apply_source_subdir || { _restore_target; printf '%scould not set up source subdir — staying connected to prior target%s\n' "$C_RED" "$C_RESET" >&2; continue; }
         _persist_connection_state
@@ -7033,10 +6715,10 @@ interactive_menu() {
           rm -rf "$_SNAP_CRED_DIR"
         fi
         ;;
-      end_finalize)
+      finish)
         populate_menu_metadata
         if [ "${MENU_END_IDLE:-0}" = "1" ]; then
-          MENU_NOTICE="Nothing to finalize yet — run [1]–[4] first."
+          MENU_NOTICE="Nothing to finalize yet — run [1]–[3] first."
           continue
         fi
         state_init "${OUTPUT_DIR:-$PWD}" 2>/dev/null || true
@@ -7082,12 +6764,12 @@ interactive_menu() {
         else
           finalize_session || _fin_rc=$?
         fi
-        [ "$_fin_rc" -eq 2 ] || press_enter
-        ;;
-      add_source)
-        local _aas_rc=0
-        add_another_source || _aas_rc=$?
-        [ "$_aas_rc" -eq 2 ] || press_enter
+        [ "$_fin_rc" -eq 2 ] && continue
+        if [ "$_fin_rc" -eq 0 ] && [ -z "${FINALIZE_LAST_PENDING:-}" ] \
+           && ! any_source_has_live_sampler && ! _any_finalize_work; then
+          return 0
+        fi
+        press_enter
         ;;
       help)
         print_help
@@ -7170,7 +6852,7 @@ interactive_menu() {
             printf '%s┗%s┛%s\n\n' "$C_YELLOW" "$RULE" "$C_RESET"
 
             if [ "$ACTIVE_RUN_KIND" = "pair" ]; then
-              printf '  %sRe-attach and use [2] to take snap 2 early, or [8] to finalize now.%s\n' "$C_DIM" "$C_RESET"
+              printf '  %sRe-attach and use [2] to take snap 2 early, or [6] to finalize now.%s\n' "$C_DIM" "$C_RESET"
               printf '  %sLeaving it alone lets snap 2 fire on schedule.%s\n\n' "$C_DIM" "$C_RESET"
               if [ -n "${TS_SAMPLER_PID:-}" ]; then
                 printf '  %sA time-series sampler is also running (pid %s); it keeps sampling too.%s\n' \
