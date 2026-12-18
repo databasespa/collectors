@@ -2526,7 +2526,9 @@ pair_finalize_now() {
     fi
     _pair_after_snap2 "$out_dir" "$(_iso_elapsed_sec "$(state_get one_time_first_snap_at)")" || return 1
   fi
-  [ -n "$(state_get one_time_completed_at)" ] && rm -f "$out_dir/pair_finalizer.log"
+  state_init "$out_dir" 2>/dev/null || true
+  [ -n "$(state_get one_time_completed_at)" ] || return 1
+  rm -f "$out_dir/pair_finalizer.log"
   return 0
 }
 
