@@ -3034,6 +3034,7 @@ _finalize_one_source() {
     fi
     [ -z "${FINALIZE_LAST_PENDING:-}" ] || { _print_not_finished "$FINALIZE_LAST_PENDING"; echo >&2; }
   fi
+  _note_unfinished_pair "$dir"
 }
 
 _print_ship() {
@@ -3048,6 +3049,18 @@ _print_ship() {
 _print_not_finished() {
   printf '\n  %s✗ Not finished:%s collected files in %s are not in a bundle yet (manifest.json could not be written).\n    They are kept; pick [6] again once the cause is fixed.\n' \
     "$C_RED" "$C_RESET" "$1" >&2
+}
+
+_note_unfinished_pair() {
+  local dir="$1" p pid_val
+  [ -d "$dir/snap1" ] || return 0
+  for p in "$dir"/mysql_collector_pair_*.pid; do
+    [ -f "$p" ] || continue
+    pid_val=$(cat "$p" 2>/dev/null || true)
+    [ -n "$pid_val" ] && kill -0 "$pid_val" 2>/dev/null && return 0
+  done
+  printf '\n  %s! Paired check not finished:%s %s has snap 1 only (its scheduler stopped).\n    Switch to that target ([5]) and pick [2] to take snap 2.\n' \
+    "$C_YELLOW" "$C_RESET" "$dir" >&2
 }
 
 _print_bundle_summary() {
@@ -6600,6 +6613,19 @@ interactive_menu() {
               ;;
             *)
               printf '  %s(cancelled — staying on the current target; the pair keeps running)%s\n' \
+                "$C_DIM" "$C_RESET" >&2
+              continue
+              ;;
+          esac
+        elif [ -d "${OUTPUT_DIR:-$PWD}/snap1" ] && [ -z "$(state_get one_time_completed_at 2>/dev/null || true)" ]; then
+          case "$(prompt_pair_early_finalize_confirm dead)" in
+            take_now)
+              pair_finalize_now || \
+                printf '%s(pair recovery encountered errors — continuing)%s\n' "$C_YELLOW" "$C_RESET" >&2
+              scan_output_dir
+              ;;
+            *)
+              printf '  %s(cancelled — staying on the current target; snap 1 is kept)%s\n' \
                 "$C_DIM" "$C_RESET" >&2
               continue
               ;;
