@@ -3078,9 +3078,9 @@ _note_unfinished_pair() {
   for p in "$dir"/mysql_collector_pair_*.pid; do
     [ -f "$p" ] || continue
     pid_val=$(cat "$p" 2>/dev/null || true)
-    [ -n "$pid_val" ] && kill -0 "$pid_val" 2>/dev/null && return 0
+    [ -n "$pid_val" ] && collector_pid "$pid_val" && return 0
   done
-  printf '\n  %s! Paired check not finished:%s %s has snap 1 only (its scheduler stopped).\n    Switch to that target ([5]) and pick [2] to take snap 2.\n' \
+  printf '\n  %s! Paired check not finished:%s %s has no pair bundle yet.\n    Switch to that target ([5]) and pick [2] to finish it.\n' \
     "$C_YELLOW" "$C_RESET" "$dir" >&2
 }
 
@@ -6647,13 +6647,16 @@ interactive_menu() {
         esac
         scan_output_dir
         state_init "${OUTPUT_DIR:-$PWD}" 2>/dev/null || true
-        local _sw_pair_pid
+        local _sw_pair_pid _sw_pair_done=0
         _sw_pair_pid="$(state_get one_time_pair_pid 2>/dev/null || true)"
         if [ -n "$_sw_pair_pid" ] && kill -0 "$_sw_pair_pid" 2>/dev/null; then
           case "$(prompt_pair_early_finalize_confirm)" in
             take_now)
-              pair_finalize_now || \
+              if pair_finalize_now; then
+                _sw_pair_done=1
+              else
                 printf '%s(pair finalize encountered errors — continuing)%s\n' "$C_YELLOW" "$C_RESET" >&2
+              fi
               scan_output_dir
               ;;
             *)
@@ -6665,8 +6668,11 @@ interactive_menu() {
         elif [ -d "${OUTPUT_DIR:-$PWD}/snap1" ] && [ -z "$(state_get one_time_completed_at 2>/dev/null || true)" ]; then
           case "$(prompt_pair_early_finalize_confirm dead)" in
             take_now)
-              pair_finalize_now || \
+              if pair_finalize_now; then
+                _sw_pair_done=1
+              else
                 printf '%s(pair recovery encountered errors — continuing)%s\n' "$C_YELLOW" "$C_RESET" >&2
+              fi
               scan_output_dir
               ;;
             *)
@@ -6726,6 +6732,15 @@ interactive_menu() {
           if [ -n "${FINALIZE_LAST_PENDING:-}" ] || _source_has_finalize_work "$cur_dir"; then
             printf '  %s✗ the current target could not be bundled — staying on it%s\n' "$C_RED" "$C_RESET" >&2
             continue
+          fi
+        fi
+
+        if [ "$_sw_pair_done" = 1 ]; then
+          local _sw_pb
+          _sw_pb="$(state_get last_bundle 2>/dev/null || true)"
+          if [ -n "$_sw_pb" ] && [ -f "$_sw_pb" ] \
+             && { [ "$needs_finalize" != 1 ] || [[ " ${FINALIZE_LAST_SHIP[*]-} " != *" $_sw_pb "* ]]; }; then
+            _print_ship "$_sw_pb"
           fi
         fi
 
