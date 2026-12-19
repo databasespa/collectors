@@ -5578,7 +5578,7 @@ handle_oneshot_action() {
   if [ -n "$pair_pid" ] && kill -0 "$pair_pid" 2>/dev/null; then
     local act; act=$(prompt_pair_inflight_action)
     case "$act" in
-      take_now)  pair_finalize_now ;;
+      take_now)  pair_finalize_now || { printf '  %s(pair finalize encountered errors — snap 1 is kept; pick [2] to retry)%s\n' "$C_YELLOW" "$C_RESET" >&2; return 1; } ;;
       restart)
         printf '  %skilling bg scheduler + discarding snap 1...%s\n' \
           "$C_DIM" "$C_RESET" >&2
@@ -5601,7 +5601,7 @@ handle_oneshot_action() {
   if [ -d "$out_dir/snap1" ] && [ -z "$(state_get one_time_completed_at)" ]; then
     local act; act=$(prompt_pair_recovery_action)
     case "$act" in
-      take_now) pair_finalize_now ;;
+      take_now) pair_finalize_now || { printf '  %s(pair finalize encountered errors — snap 1 is kept; pick [2] to retry)%s\n' "$C_YELLOW" "$C_RESET" >&2; return 1; } ;;
       discard)
         printf '  %sdiscarding snap 1...%s\n' "$C_DIM" "$C_RESET" >&2
         rm -rf "$out_dir/snap1" "$out_dir/snap2" "$out_dir/auth.cnf"
