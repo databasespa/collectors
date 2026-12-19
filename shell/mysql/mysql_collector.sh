@@ -2699,7 +2699,9 @@ _source_has_finalize_work() {
            "$dir"/mysql_global_variables_*.json \
            "$dir"/mysql_checks_*.json \
            "$dir"/mysql_schema_*.json \
-           "$dir"/mysql_security_*.json; do
+           "$dir"/mysql_security_*.json \
+           "$dir"/mysql_top_queries_*.json \
+           "$dir"/mysql_innodb_engine_*.json; do
     [ -f "$p" ] || continue
     case "${p##*/}" in *time_series*) continue ;; esac
     return 0
@@ -3367,6 +3369,11 @@ bundle_session_artifacts() {
       rm -f "$dir/$base"
     done
     state_set "last_bundle=$bundle"
+    if [ "${#copied[@]}" -lt "${#files[@]}" ]; then
+      printf '\n  %s✗ some files could not be added to the bundle%s — kept loose in %s\n\n' \
+        "$C_RED" "$C_RESET" "$dir" >&2
+      return 3
+    fi
     echo "$bundle"
     return 0
   fi
