@@ -1008,6 +1008,50 @@ INNODB_SNAPSHOT_SQL="JSON_OBJECT(
   'deadlocks',     IFNULL((SELECT CAST(VARIABLE_VALUE AS UNSIGNED) FROM information_schema.GLOBAL_STATUS WHERE VARIABLE_NAME='Innodb_deadlocks'), -1)
 )"
 
+_innodb_redact_py() {
+  cat <<'PY'
+import re
+THREAD_RE = re.compile(r'^((?:MySQL|MariaDB) thread id \d+, OS thread handle \d+, query id \d+)')
+FIELD_RE = re.compile(r'^\s*\d+: (len \d+;|SQL NULL)')
+SQL_END_RE = re.compile(r'^(\*\*\* (\(\d+\) |WAITING FOR |CONFLICTING WITH|WE ROLL BACK )|Foreign key constraint fails for table )')
+ROW_END_RE = re.compile(r'^(\*\*\* |RECORD LOCKS space id \d|Record lock, heap no \d|TABLE LOCK table |TRANSACTION \d'
+                        r'|But in parent table |the closest match we can find|Trying to |DATA TUPLE: |PHYSICAL RECORD: '
+                        r'|(?:MySQL|MariaDB) thread id \d|\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})')
+
+def redact_body(body):
+    out, mode, marked = [], None, False
+    for line in body.split('\n'):
+        if mode == 'sql':
+            if not SQL_END_RE.match(line):
+                if not marked and line.strip():
+                    out.append('[SQL redacted]')
+                    marked = True
+                continue
+            mode = None
+        elif mode == 'row':
+            if FIELD_RE.match(line) or not ROW_END_RE.match(line):
+                if not marked and line.strip():
+                    out.append(' [row data redacted]')
+                    marked = True
+                continue
+            mode = None
+        s = line.strip()
+        m = THREAD_RE.match(s)
+        if m:
+            out.append(m.group(1) + ' [client redacted]')
+            mode, marked = 'sql', False
+            continue
+        if FIELD_RE.match(line):
+            out.append(' [row data redacted]')
+            mode, marked = 'row', True
+            continue
+        out.append(line)
+        if 'PHYSICAL RECORD' in s or s.startswith('DATA TUPLE'):
+            mode, marked = 'row', False
+    return '\n'.join(out)
+PY
+}
+
 _capture_innodb_events() {
   local out_dir="$1"
   if [ -z "$out_dir" ] || [ ! -d "$out_dir" ]; then return 0; fi
@@ -1021,7 +1065,7 @@ _capture_innodb_events() {
   raw_tmp=$(mktemp 2>/dev/null) || return 0
   printf '%s' "$raw" > "$raw_tmp"
 
-  python3 - "$out_dir/.innodb_events_work.ndjson" "$out_dir/.innodb_events_state" "$raw_tmp" "$REDACT" 2>/dev/null <<'PY'
+  python3 - "$out_dir/.innodb_events_work.ndjson" "$out_dir/.innodb_events_state" "$raw_tmp" "$REDACT" "$(_innodb_redact_py)" 2>/dev/null <<'PY'
 import sys, os, json, re
 
 work_path, state_path, raw_path = sys.argv[1], sys.argv[2], sys.argv[3]
@@ -1071,41 +1115,7 @@ if os.path.exists(state_path):
 
 TS_RE = re.compile(r'(\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2})')
 
-THREAD_RE = re.compile(r'^((?:MySQL|MariaDB) thread id \d+, OS thread handle \d+, query id \d+)')
-FIELD_RE = re.compile(r'^\s*\d+: (len \d+;|SQL NULL)')
-STRUCTURAL = ('***', 'TRANSACTION', 'RECORD LOCKS', 'Record lock', 'TABLE LOCK',
-              'mysql tables in use', 'LOCK WAIT', 'MySQL thread id',
-              'MariaDB thread id', 'Foreign key constraint fails',
-              'But in parent table', 'Trying to', 'the closest match',
-              'DATA TUPLE', 'PHYSICAL RECORD', 'Transaction:')
-
-def redact_body(body):
-    out, skipping = [], None
-    for line in body.split('\n'):
-        s = line.strip()
-        structural = ((s.startswith(STRUCTURAL) or TS_RE.match(s))
-                      and not FIELD_RE.match(line))
-        if skipping and not structural:
-            if skipping == 'sql':
-                out.append('[SQL redacted]')
-            elif skipping == 'row':
-                out.append(' [row data redacted]')
-            skipping = 'done'
-            continue
-        skipping = None
-        m = THREAD_RE.match(s)
-        if m:
-            out.append(m.group(1) + ' [client redacted]')
-            skipping = 'sql'
-            continue
-        if FIELD_RE.match(line):
-            out.append(' [row data redacted]')
-            skipping = 'done'
-            continue
-        out.append(line)
-        if 'PHYSICAL RECORD' in s or s.startswith('DATA TUPLE'):
-            skipping = 'row'
-    return '\n'.join(out)
+exec(sys.argv[5])
 
 def emit(kind, body, key):
     if not body or not body.strip():
@@ -1155,9 +1165,12 @@ finalize_innodb_events() {
     return 0
   fi
 
-  python3 - "$work" "$final_file" "$ts" 2>/dev/null <<'PY'
+  python3 - "$work" "$final_file" "$ts" "${REDACT:-0}" "$(_innodb_redact_py)" 2>/dev/null <<'PY'
 import sys, os, json
 work, final, ts = sys.argv[1], sys.argv[2], sys.argv[3]
+redact = sys.argv[4] == '1'
+if redact:
+    exec(sys.argv[5])
 deadlocks, fks = [], []
 seen_d, seen_f = set(), set()
 if os.path.exists(work):
@@ -1178,12 +1191,12 @@ if os.path.exists(work):
                     if t in seen_d:
                         continue
                     seen_d.add(t)
-                    deadlocks.append({'ts': t, 'body': body or ''})
+                    deadlocks.append({'ts': t, 'body': redact_body(body or '') if redact else (body or '')})
                 elif kind == 'fk_error':
                     if t in seen_f:
                         continue
                     seen_f.add(t)
-                    fks.append({'ts': t, 'body': body or ''})
+                    fks.append({'ts': t, 'body': redact_body(body or '') if redact else (body or '')})
     except OSError:
         pass
 
@@ -3051,7 +3064,7 @@ _print_ship() {
 }
 
 _print_not_finished() {
-  printf '\n  %s✗ Not finished:%s collected files in %s are not in a bundle yet (manifest.json could not be written).\n    They are kept; pick [6] again once the cause is fixed.\n' \
+  printf '\n  %s✗ Not finished:%s collected files in %s are not in a bundle yet (the bundle could not be completed).\n    They are kept; pick [6] again once the cause is fixed.\n' \
     "$C_RED" "$C_RESET" "$1" >&2
 }
 
@@ -3258,7 +3271,8 @@ bundle_session_artifacts() {
            "$dir"/mysql_checks_*.json \
            "$dir"/mysql_security_*.json \
            "$dir"/mysql_schema_*.json \
-           "$dir"/mysql_top_queries_*.json; do
+           "$dir"/mysql_top_queries_*.json \
+           "$dir"/mysql_innodb_engine_*.json; do
     [ -f "$f" ] || continue
     case "${f##*/}" in *time_series*) continue ;; esac
     precheck+=("$f")
@@ -3285,7 +3299,12 @@ bundle_session_artifacts() {
       case "${_prior_innodb##*/}" in *time_series*) continue ;; esac
       rm -f "$_prior_innodb"
     done
-    finalize_innodb_events "$dir" "$dir/mysql_innodb_engine_${_host_tag}_${_session_id}.json" 2>/dev/null || true
+    local _prev_bundle="$dir/mysql_collector_${_host_tag}_${_session_id}.tar.gz" _prev_innodb=0
+    [ -f "$_prev_bundle" ] \
+      && _prev_innodb=$(tar -tzf "$_prev_bundle" 2>/dev/null | grep -v time_series | grep -c '^mysql_innodb_engine_' || true)
+    if [ -f "$dir/.innodb_events_work.ndjson" ] || [ "${_prev_innodb:-0}" = 0 ]; then
+      finalize_innodb_events "$dir" "$dir/mysql_innodb_engine_${_host_tag}_${_session_id}.json" 2>/dev/null || true
+    fi
   fi
   if ! write_manifest_json "$dir/manifest.json" "oneshot" 2>/dev/null; then
     rm -f "$dir/manifest.json"
@@ -5836,7 +5855,7 @@ abort_collector() {
     if [ "${#_ABORT_BUNDLES[@]}" -gt 0 ]; then
       printf '\n  %s✓ Collector aborted — partial bundle saved%s\n' "$C_GREEN" "$C_RESET"
     elif [ "${#_ABORT_PENDING[@]}" -gt 0 ]; then
-      printf '\n  %s✗ Collector aborted — collected files not bundled (manifest.json could not be written)%s\n' "$C_RED" "$C_RESET"
+      printf '\n  %s✗ Collector aborted — collected files not bundled (the bundle could not be completed)%s\n' "$C_RED" "$C_RESET"
     else
       printf '\n  %s✓ Collector aborted — nothing had been collected, so no bundle%s\n' "$C_GREEN" "$C_RESET"
     fi
