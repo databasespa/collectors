@@ -60,14 +60,11 @@ menu, check progress or stop it.
 |---|---|
 | `1` | Time-series sampling |
 | `2` | One-time health checks (single snapshot or pair) |
-| `3` | Security audit |
-| `4` | Schema audit |
-| `5` | Show server info |
-| `6` | View recent runs |
-| `7` | Reconnect / change target |
-| `8` | End collector and finalize the bundle |
-| `9` | Add another source |
-| `h` / `q` / `x` | Help / quit (sampler keeps running) / abort |
+| `3` | Audits: security and schema (default), security only, or schema only |
+| `4` | Server info and recent runs |
+| `5` | Targets: connect a new target (this one keeps running), finish this one first, or switch to a saved session |
+| `6` | Finish and bundle (exits when nothing else is running) |
+| `h` / `q` / `x` | Help / quit (sampler keeps running) / abort (listed once something runs or is collected) |
 
 The security and schema audits run only when picked from the menu, never
 unattended. Before they run any query, they list every missing privilege as a
@@ -75,7 +72,7 @@ ready-to-run `GRANT`.
 
 ### Finalizing
 
-The bundle is finalized when you pick `[8] End collector and finalize`, when
+The bundle is finalized when you pick `[6] Finish and bundle`, when
 `--duration` elapses, or when the sampler receives `kill -TERM <pid>`. Files
 are renamed, the time-series NDJSON is gzipped, and one `.tar.gz` appears in
 the output directory.
@@ -89,8 +86,8 @@ the output directory.
 | `mysql_checks_*.json` | Server identity, version and performance checks |
 | `mysql_innodb_engine_*.json` | InnoDB engine status, plus captured deadlocks and foreign-key errors |
 | `mysql_top_queries_*.json` | Top statements by cost from `performance_schema` (when it is enabled) |
-| `mysql_security_*.json` | Security audit results (only if `[3]` was run) |
-| `mysql_schema_*.json` | Schema audit results (only if `[4]` was run) |
+| `mysql_security_*.json` | Security audit results (only if `[3]` Audits ran it) |
+| `mysql_schema_*.json` | Schema audit results (only if `[3]` Audits ran it) |
 | `manifest.json` | What was collected, when and from which server |
 
 Pair-mode bundles contain `snap1/` and `snap2/` folders.
@@ -103,7 +100,7 @@ Create a dedicated user:
 CREATE USER 'collector'@'%' IDENTIFIED BY 'choose-a-strong-password';
 GRANT PROCESS, SELECT ON *.* TO 'collector'@'%';
 GRANT EXECUTE ON sys.* TO 'collector'@'%';
--- Optional, shows primary / replica role in [5] Server info:
+-- Optional, shows primary / replica role in [4] Server info:
 GRANT REPLICA MONITOR ON *.* TO 'collector'@'%';
 ```
 
