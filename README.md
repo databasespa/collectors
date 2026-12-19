@@ -82,7 +82,7 @@ The collectors are designed to minimize their impact on production database envi
 
 - **Read-only:** Database collection uses read-only operations and does not modify application data or database structures.
 - **Optional audits:** Security and schema audits are executed only when explicitly selected.
-- **Data redaction:** The `--redact` option hashes host names before sharing a diagnostic bundle.
+- **Data redaction:** The `--redact` option hashes host names and strips SQL text, client host/user and row data from deadlock and foreign-key captures before you share a diagnostic bundle.
 - **Transparent collection:** The scripts are open source, allowing you to inspect exactly what is collected.
 
 Always review the contents of a diagnostic bundle before sharing it, especially when working with production environments or sensitive infrastructure.
