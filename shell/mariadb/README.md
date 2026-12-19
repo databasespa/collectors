@@ -77,6 +77,9 @@ The bundle is finalized when you pick `[6] Finish and bundle`, when
 are renamed, the time-series NDJSON is gzipped, and one `.tar.gz` appears in
 the output directory.
 
+A pair finalizes on its own: when the wait elapses, the background process
+takes snapshot 2 and writes the bundle, even if you have quit the menu.
+
 ### What is in the bundle
 
 | File | Contents |
