@@ -2233,7 +2233,7 @@ run_oneshot_mode() {
                  "$out_dir"/mysql_checks_*.json \
                  "$out_dir"/mysql_innodb_engine_*.json; do
       [ -f "$prior" ] || continue
-      case "$prior" in *time_series*) continue ;; esac
+      case "${prior##*/}" in *time_series*) continue ;; esac
       rm -f "$prior"
     done
   fi
@@ -2701,7 +2701,7 @@ _source_has_finalize_work() {
            "$dir"/mysql_schema_*.json \
            "$dir"/mysql_security_*.json; do
     [ -f "$p" ] || continue
-    case "$p" in *time_series*) continue ;; esac
+    case "${p##*/}" in *time_series*) continue ;; esac
     return 0
   done
   for p in "$dir"/mysql_global_status_time_series_*.ndjson "$dir"/mysql_global_status_time_series_*.ndjson.gz; do
@@ -3279,7 +3279,7 @@ bundle_session_artifacts() {
            "$dir"/mysql_schema_*.json \
            "$dir"/mysql_top_queries_*.json; do
     [ -f "$f" ] || continue
-    case "$f" in *time_series*) continue ;; esac
+    case "${f##*/}" in *time_series*) continue ;; esac
     precheck+=("$f")
   done
   [ "${#precheck[@]}" -gt 0 ] || return 0
@@ -3294,14 +3294,14 @@ bundle_session_artifacts() {
   if [ ! -f "$dir/.innodb_events_work.ndjson" ]; then
     for _prior_innodb in "$dir"/mysql_innodb_engine_*.json; do
       [ -f "$_prior_innodb" ] || continue
-      case "$_prior_innodb" in *time_series*) continue ;; esac
+      case "${_prior_innodb##*/}" in *time_series*) continue ;; esac
       _kept_innodb=1
     done
   fi
   if [ -z "$_kept_innodb" ]; then
     for _prior_innodb in "$dir"/mysql_innodb_engine_*.json; do
       [ -f "$_prior_innodb" ] || continue
-      case "$_prior_innodb" in *time_series*) continue ;; esac
+      case "${_prior_innodb##*/}" in *time_series*) continue ;; esac
       rm -f "$_prior_innodb"
     done
     finalize_innodb_events "$dir" "$dir/mysql_innodb_engine_${_host_tag}_${_session_id}.json" 2>/dev/null || true
@@ -3324,7 +3324,7 @@ bundle_session_artifacts() {
            "$dir"/mysql_innodb_engine_*.json \
            "$dir"/manifest.json; do
     [ -f "$f" ] || continue
-    case "$f" in *time_series*) continue ;; esac
+    case "${f##*/}" in *time_series*) continue ;; esac
     base="$(basename "$f")"
     files+=("$base")
   done
@@ -3388,7 +3388,7 @@ _loose_audit_files() {
   for f in "$dir"/mysql_security_*.json "$dir"/mysql_schema_*.json \
            "$dir"/mysql_top_queries_*.json; do
     [ -s "$f" ] || continue
-    case "$f" in *time_series*) continue ;; esac
+    case "${f##*/}" in *time_series*) continue ;; esac
     [ "$(tail -c 64 "$f" | tr -d '[:space:]' | tail -c 1)" = "}" ] || continue
     basename "$f"
   done
@@ -4240,7 +4240,7 @@ scan_output_dir() {
   local f best_one="" best_ts=""
   for f in "$dir"/mysql_collector_*.tar.gz; do
     [ -f "$f" ] || continue
-    if [[ "$f" == *time_series* ]] || [[ "$f" == *timeseries* ]]; then
+    if [[ "${f##*/}" == *time_series* ]] || [[ "${f##*/}" == *timeseries* ]]; then
       if [ -z "$best_ts" ] || [ "$f" -nt "$best_ts" ]; then
         best_ts="$f"
       fi
@@ -4269,7 +4269,7 @@ scan_output_dir() {
       ACTIVE_PIDFILE="$f"
       ACTIVE_PID="$pid"
       ACTIVE_RUN_STARTED=$(format_filename_ts "$f")
-      if [[ "$f" == *time_series* ]]; then
+      if [[ "${f##*/}" == *time_series* ]]; then
         ACTIVE_RUN_KIND="time_series"
         local stub="${f##*mysql_collector_time_series_}"
         stub="${stub%.pid}"
@@ -4935,7 +4935,7 @@ _list_pending_loose() {
   local pattern="$1" d="$2" f
   for f in "$d"/$pattern; do
     [ -f "$f" ] || continue
-    case "$f" in *time_series*) continue ;; esac
+    case "${f##*/}" in *time_series*) continue ;; esac
     echo "$f"
   done
 }
@@ -5175,12 +5175,12 @@ _delete_prior_bundles_for_kind() {
       *_pair_*) continue ;;
     esac
     if [ "$kind" = "time_series" ]; then
-      case "$f" in
+      case "${f##*/}" in
         *time_series*) ;;
         *) continue ;;
       esac
     else
-      case "$f" in
+      case "${f##*/}" in
         *time_series*) continue ;;
       esac
       local _extra
@@ -5918,7 +5918,7 @@ _drop_prior_audits() {
   local prior
   for prior in "$1/$2"_*.json; do
     [ -f "$prior" ] && [ "$prior" != "$3" ] || continue
-    case "$prior" in *time_series*) continue ;; esac
+    case "${prior##*/}" in *time_series*) continue ;; esac
     rm -f "$prior"
   done
 }
@@ -6298,7 +6298,7 @@ _schema_audit_show_completion() {
           local prior
           for prior in "$out_dir2"/mysql_schema_*.json; do
             [ -f "$prior" ] || continue
-            case "$prior" in *time_series*) continue ;; esac
+            case "${prior##*/}" in *time_series*) continue ;; esac
             if [ -z "$prior_saved" ] && [ -n "$reuse_csv" ]; then
               prior_saved="$out_dir2/.schema_prior_$$.json"
               cp -p "$prior" "$prior_saved" 2>/dev/null || prior_saved=""
