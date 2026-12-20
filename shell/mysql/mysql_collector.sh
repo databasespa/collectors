@@ -2552,11 +2552,17 @@ pair_finalize_now() {
         "$C_YELLOW" "$C_RESET" >&2
       kill -KILL "$pid" 2>/dev/null || true
       [ -n "$pidfile" ] && rm -f "$pidfile"
+      local _locked=0 _k
+      _state_lock "$STATE_FILE" && _locked=1
       _state_load 2>/dev/null || true
       if [ "$(state_get one_time_pair_pid)" = "$pid" ]; then
         rm -f "$out_dir/auth.cnf"
-        state_set "one_time_pair_pid=" "one_time_pair_pidfile="
+        for _k in one_time_pair_pid one_time_pair_pidfile; do
+          printf -v "$(_state_varname "$_k")" '%s' ""
+        done
+        _state_flush 2>/dev/null || true
       fi
+      if [ "$_locked" = 1 ]; then _state_unlock "$STATE_FILE"; fi
     fi
   else
     printf '  %s⚠ background scheduler not running — taking snap 2 inline%s\n' \
@@ -6272,6 +6278,17 @@ run_schema_audit() {
       case "${_p##*/}" in *time_series*) continue ;; esac
       rm -f "$f_top"; break
     done
+    if [ -f "$f_top" ]; then
+      state_init "$out_dir" 2>/dev/null || true
+      local _sid _sh _sb
+      _sid="$(state_get session_id)"
+      _sh="$(state_get host_used)"; [ -n "$_sh" ] || _sh="${HOSTNAME_FILE:-mysql}"
+      _sb="$out_dir/mysql_collector_${_sh}_${_sid}.tar.gz"
+      if [ -n "$_sid" ] && [ -f "$_sb" ] \
+         && [ "$(tar -tzf "$_sb" 2>/dev/null | grep -c '^mysql_top_queries_' || true)" -gt 0 ]; then
+        rm -f "$f_top"
+      fi
+    fi
   fi
 
   _schema_audit_record "$out_dir" "$file" "$timeout_sec"
