@@ -1268,7 +1268,7 @@ write_top_queries_json() {
   if [ "${PERF_SCHEMA_ON:-0}" != "1" ] && [ "${PERF_SCHEMA_ON:-OFF}" != "ON" ]; then
     printf '{"collected_at":"%s","perf_schema_enabled":false,"top_queries":null,"note":"performance_schema is OFF on this MariaDB instance — top-queries digest skipped (enable with performance_schema=ON in my.cnf and restart to capture this)"}\n' \
       "$ts" > "$file"
-    return 0
+    return 2
   fi
 
   local sql="SELECT IFNULL((
@@ -1305,7 +1305,7 @@ SELECT JSON_ARRAYAGG(JSON_OBJECT(
   if [ "$rc" -ne 0 ] || [ -z "$payload" ]; then
     printf '{"collected_at":"%s","perf_schema_enabled":true,"top_queries":null,"note":"digest query failed"}\n' \
       "$ts" > "$file"
-    return 0
+    return 2
   fi
   printf '{"collected_at":"%s","perf_schema_enabled":true,"top_queries":%s}\n' \
     "$ts" "$payload" > "$file"
@@ -1580,7 +1580,7 @@ SELECT IFNULL((SELECT JSON_ARRAYAGG(JSON_OBJECT(
   'column_name',       column_name,
   'data_type',         data_type,
   'auto_increment',    auto_increment,
-  'fill_rate_percent', ROUND(auto_increment_ratio * 100, 1)))
+  'fill_rate_percent', ROUND(auto_increment_ratio * 100, 1)) ORDER BY auto_increment_ratio DESC)
 FROM (
   SELECT table_schema, table_name, column_name, data_type, auto_increment, auto_increment_ratio
   FROM sys.schema_auto_increment_columns
@@ -3456,7 +3456,7 @@ ts_finalize() {
   if [ -n "$TS_OUTPUT_DIR" ] && [ -n "$TS_TIMESTAMP" ]; then
     local _top_path="$TS_OUTPUT_DIR/mysql_top_queries_time_series_${TS_HOST_TAG:-mysql}_${TS_TIMESTAMP}.json"
     if [ ! -f "$TS_OUTPUT_DIR/.mc_abort" ] \
-       && write_top_queries_json "$_top_path" 2>/dev/null && [ -f "$_top_path" ]; then
+       && { write_top_queries_json "$_top_path" 2>/dev/null; [ $? -ne 1 ]; } && [ -f "$_top_path" ]; then
       TS_FILES_FOR_TAR+=("$(basename "$_top_path")")
     fi
     local _inn_path="$TS_OUTPUT_DIR/mysql_innodb_engine_time_series_${TS_HOST_TAG:-mysql}_${TS_TIMESTAMP}.json"
@@ -5198,9 +5198,12 @@ ask_about_active_run() {
 
 _delete_prior_bundles_for_kind() {
   local dir="$1" kind="$2"
-  local count=0 f stem h
+  local count=0 f stem h nl=$'\n'
   for f in "$dir"/mysql_collector_*.tar.gz; do
     [ -f "$f" ] || continue
+    if [ -n "${3:-}" ]; then
+      case "$nl$3$nl" in *"$nl$f$nl"*) ;; *) continue ;; esac
+    fi
     case "${f##*/}" in
       *_pair_*) continue ;;
     esac
@@ -5248,10 +5251,12 @@ _bundle_extra_contents() {
 
 RERUN_NOTE=""
 RERUN_PENDING=0
+RERUN_PRIOR=""
 confirm_rerun() {
   scan_output_dir
   state_init "${OUTPUT_DIR:-$PWD}" 2>/dev/null || true
   RERUN_NOTE=""; RERUN_PENDING=0
+  RERUN_PRIOR=$(printf '%s\n' "${OUTPUT_DIR:-$PWD}"/mysql_collector_*.tar.gz)
   case "$1" in
     one_time)
       [ -n "${STATE_ONE_TIME_COMPLETED_AT:-}" ] || return 0
@@ -5283,7 +5288,7 @@ _apply_rerun_removal() {
     *) return 0 ;;
   esac
   RERUN_PENDING=0
-  removed=$(_delete_prior_bundles_for_kind "${OUTPUT_DIR:-$PWD}" "$kind")
+  removed=$(_delete_prior_bundles_for_kind "${OUTPUT_DIR:-$PWD}" "$kind" "$RERUN_PRIOR")
   [ "${removed:-0}" -gt 0 ] 2>/dev/null && \
     printf '  %s✓ removed the previous %s bundle%s\n' "$C_GREEN" "$label" "$C_RESET" >&2
   return 0
@@ -6221,7 +6226,17 @@ run_schema_audit() {
     1|ON) printf '  %scapturing top-30 query digests...%s\n' "$C_DIM" "$C_RESET" >&2 ;;
     *)    printf '  %s%-64s %s– skipped (performance_schema OFF)%s\n' "$C_DIM" "top-30 query digests" "$C_DIM" "$C_RESET" >&2 ;;
   esac
-  write_top_queries_json "$f_top" && _drop_prior_audits "$out_dir" mysql_top_queries "$f_top" || true
+  local _top_rc=0 _p
+  write_top_queries_json "$f_top" || _top_rc=$?
+  if [ "$_top_rc" -eq 0 ]; then
+    _drop_prior_audits "$out_dir" mysql_top_queries "$f_top"
+  else
+    for _p in "$out_dir"/mysql_top_queries_*.json; do
+      [ -f "$_p" ] && [ "$_p" != "$f_top" ] || continue
+      case "${_p##*/}" in *time_series*) continue ;; esac
+      rm -f "$f_top"; break
+    done
+  fi
 
   _schema_audit_record "$out_dir" "$file" "$timeout_sec"
   return 0
