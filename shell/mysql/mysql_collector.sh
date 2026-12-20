@@ -99,6 +99,10 @@ parse_interval() {
     echo "parse_interval: invalid input: $input" >&2
     return 1
   fi
+  if [ "${#num}" -gt 6 ]; then
+    echo "parse_interval: interval must be <= ${INTERVAL_MAX_SEC}s / 10m (got '$input')" >&2
+    return 1
+  fi
   case "$suffix" in
     "" | s) ;;
     m)      num=$((num * 60)) ;;
@@ -268,11 +272,7 @@ _acquire_pidfile_locked() {
     fi
   fi
 
-  local kind_prefix
-  case "$pidfile" in
-    *_time_series_*) kind_prefix="mysql_collector_time_series_" ;;
-    *)               kind_prefix="mysql_collector_" ;;
-  esac
+  local kind_prefix="mysql_collector_time_series_"
   local f other_pid
   for f in "$dir"/"$kind_prefix"*.pid; do
     [ -f "$f" ] || continue
@@ -1213,7 +1213,7 @@ write_top_queries_json() {
   if [ "${PERF_SCHEMA_ON:-0}" != "1" ] && [ "${PERF_SCHEMA_ON:-OFF}" != "ON" ]; then
     printf '{"collected_at":"%s","perf_schema_enabled":false,"top_queries":null,"note":"performance_schema is OFF on this server — top-queries digest skipped"}\n' \
       "$ts" > "$file"
-    return 0
+    return 2
   fi
 
   local sql="SELECT IFNULL((
@@ -1250,7 +1250,7 @@ SELECT JSON_ARRAYAGG(JSON_OBJECT(
   if [ "$rc" -ne 0 ] || [ -z "$payload" ]; then
     printf '{"collected_at":"%s","perf_schema_enabled":true,"top_queries":null,"note":"digest query failed"}\n' \
       "$ts" > "$file"
-    return 0
+    return 2
   fi
   printf '{"collected_at":"%s","perf_schema_enabled":true,"top_queries":%s}\n' \
     "$ts" "$payload" > "$file"
@@ -1544,17 +1544,20 @@ SELECT $HINT JSON_OBJECT('count', COUNT(*)) FROM (
 ) t;"
 
   local q_auto_inc="
-SELECT $HINT IFNULL(JSON_ARRAYAGG(JSON_OBJECT(
+SELECT $HINT IFNULL((SELECT JSON_ARRAYAGG(JSON_OBJECT(
   'table_schema',      table_schema,
   'table_name',        table_name,
   'column_name',       column_name,
   'data_type',         data_type,
   'auto_increment',    auto_increment,
-  'fill_rate_percent', ROUND(auto_increment_ratio * 100, 1))), JSON_ARRAY())
-FROM sys.schema_auto_increment_columns
-WHERE table_schema NOT IN ('information_schema','mysql','performance_schema','sys','mysql_innodb_cluster_metadata')
-  AND auto_increment_ratio > 0.70
-ORDER BY auto_increment_ratio DESC;"
+  'fill_rate_percent', ROUND(auto_increment_ratio * 100, 1)))
+FROM (
+  SELECT table_schema, table_name, column_name, data_type, auto_increment, auto_increment_ratio
+  FROM sys.schema_auto_increment_columns
+  WHERE table_schema NOT IN ('information_schema','mysql','performance_schema','sys','mysql_innodb_cluster_metadata')
+    AND auto_increment_ratio > 0.70
+  ORDER BY auto_increment_ratio DESC
+  LIMIT 1000) t), JSON_ARRAY());"
 
   local q_full_scans="
 SELECT $HINT JSON_OBJECT('count', COUNT(*))
@@ -1652,16 +1655,14 @@ SELECT $HINT JSON_OBJECT(
   )
   local n="${#queries[@]}"
   local idx=0 entry name label varname sql start_ts end_ts elapsed
-  local val rc
+  local val
   local r_tables_combined="" r_tables_without_primary_keys="" r_auto_increment_usage=""
   local r_full_table_scans="" r_unused_indexes="" r_redundant_indexes="" r_tables_near_index_limit=""
   local r_tables_near_column_limit="" r_triggers="" r_foreign_keys=""
   local engine_expr schemas_expr top_tables_expr frag_expr idx_gt_data_expr large_tables_expr
 
   SCHEMA_AUDIT_STOP=0
-  SCHEMA_AUDIT_INT_COUNT=0
   _schema_audit_on_int() {
-    SCHEMA_AUDIT_INT_COUNT=$((SCHEMA_AUDIT_INT_COUNT + 1))
     if [ "$SCHEMA_AUDIT_STOP" -eq 0 ]; then
       SCHEMA_AUDIT_STOP=1
       printf '\n  %s⚠ stopping after current query — remaining steps will be skipped.%s\n' \
@@ -1687,6 +1688,7 @@ SELECT $HINT JSON_OBJECT(
     SCHEMA_AUDIT_QUERY_LABELS+=("$label")
 
     if [ -n "${SCHEMA_AUDIT_REUSE_LIST:-}" ] && \
+       command -v python3 >/dev/null 2>&1 && \
        [ -n "${SCHEMA_AUDIT_PRIOR_FILE:-}" ] && \
        [ -f "${SCHEMA_AUDIT_PRIOR_FILE}" ]; then
       case ",${SCHEMA_AUDIT_REUSE_LIST}," in
@@ -1743,7 +1745,6 @@ SELECT $HINT JSON_OBJECT(
       "$C_DIM" "$idx" "$progress_total" "$C_RESET" "$C_BOLD" "$label" "$C_RESET" >&2
     start_ts=$SECONDS
     val=$(sql_value_from_query "$sql" "$name")
-    rc=$?
     end_ts=$SECONDS
     elapsed=$((end_ts - start_ts))
 
@@ -2006,6 +2007,7 @@ SELECT JSON_OBJECT(
   'sql_mode',                (SELECT VARIABLE_VALUE FROM performance_schema.global_variables WHERE VARIABLE_NAME='sql_mode'));"
 
   local non_admin_filter="user NOT IN ('root','rdsadmin','rdsrepladmin','cloudsqladmin','mysql.sys','mysql.session','mysql.infoschema','mysql.pxc.sst.user') AND user <> '' AND account_locked = 'N' AND $rds_master_filter"
+  [ -n "${IGNORE_USERS_CSV:-}" ] && non_admin_filter="$user_filter AND user <> '' AND account_locked = 'N'"
   local q_priv_audit
   q_priv_audit="
 SELECT JSON_OBJECT(
@@ -2252,11 +2254,11 @@ run_oneshot_mode() {
   fi
 
   printf '  %s[1/4]%s collecting global status...\n' "$C_DIM" "$C_RESET" >&2
-  write_global_status_json "$f_status" || { printf '%sglobal status failed%s\n' "$C_RED" "$C_RESET" >&2; return 1; }
+  write_global_status_json "$f_status" || { rm -f "$f_status"; printf '%sglobal status failed%s\n' "$C_RED" "$C_RESET" >&2; return 1; }
   printf '  %s[2/4]%s collecting global variables...\n' "$C_DIM" "$C_RESET" >&2
-  write_global_variables_json "$f_vars" || { printf '%sglobal variables failed%s\n' "$C_RED" "$C_RESET" >&2; return 1; }
+  write_global_variables_json "$f_vars" || { rm -f "$f_status" "$f_vars"; printf '%sglobal variables failed%s\n' "$C_RED" "$C_RESET" >&2; return 1; }
   printf '  %s[3/4]%s collecting perf + version checks...\n' "$C_DIM" "$C_RESET" >&2
-  write_checks_json "$f_checks" || { rm -f "$f_checks"; printf '%schecks failed%s\n' "$C_RED" "$C_RESET" >&2; return 1; }
+  write_checks_json "$f_checks" || { rm -f "$f_status" "$f_vars" "$f_checks"; printf '%schecks failed%s\n' "$C_RED" "$C_RESET" >&2; return 1; }
   printf '  %s[4/4]%s capturing InnoDB engine status...\n' "$C_DIM" "$C_RESET" >&2
   finalize_innodb_events "$out_dir" "$f_innodb_eng" || true
 
@@ -2549,7 +2551,18 @@ pair_finalize_now() {
       printf '  %s⚠ bg finalizer did not exit within 90s — killing%s\n' \
         "$C_YELLOW" "$C_RESET" >&2
       kill -KILL "$pid" 2>/dev/null || true
-      rm -f "$out_dir/auth.cnf"
+      [ -n "$pidfile" ] && rm -f "$pidfile"
+      local _locked=0 _k
+      _state_lock "$STATE_FILE" && _locked=1
+      _state_load 2>/dev/null || true
+      if [ "$(state_get one_time_pair_pid)" = "$pid" ]; then
+        rm -f "$out_dir/auth.cnf"
+        for _k in one_time_pair_pid one_time_pair_pidfile; do
+          printf -v "$(_state_varname "$_k")" '%s' ""
+        done
+        _state_flush 2>/dev/null || true
+      fi
+      if [ "$_locked" = 1 ]; then _state_unlock "$STATE_FILE"; fi
     fi
   else
     printf '  %s⚠ background scheduler not running — taking snap 2 inline%s\n' \
@@ -2610,6 +2623,11 @@ launch_background_sampler() {
   [ "$REDACT" = "1" ] && child_args+=(--redact)
   [ -n "$duration" ] && child_args+=(--duration="$duration")
 
+  local _pre_pf=" " pf
+  for pf in "$OUTPUT_DIR"/mysql_collector_time_series_*.pid; do
+    [ -f "$pf" ] && _pre_pf="${_pre_pf}${pf} "
+  done
+
   _detach_prefix
   nohup ${DETACH_PREFIX[@]+"${DETACH_PREFIX[@]}"} "$SCRIPT_PATH" "${child_args[@]}" </dev/null >/dev/null 2>&1 &
   local pid=$!
@@ -2620,6 +2638,7 @@ launch_background_sampler() {
   while [ "$waited" -lt 30 ]; do
     for pf in "$OUTPUT_DIR"/mysql_collector_time_series_*.pid; do
       [ -f "$pf" ] || continue
+      case "$_pre_pf" in *" $pf "*) continue ;; esac
       found=1
       break
     done
@@ -2834,6 +2853,10 @@ _package_dead_ts_samples() {
       printf '\n  %s✓ bundled samples left by a stopped sampler%s  %s\n' \
         "$C_GREEN" "$C_RESET" "$(basename "$bundle")" >&2
       rc=0
+    else
+      printf '\n  %s✗ samples left by a stopped sampler could not be bundled%s — kept in %s\n\n' \
+        "$C_RED" "$C_RESET" "$dir" >&2
+      FINALIZE_LAST_PENDING="$dir"
     fi
   done
   return "$rc"
@@ -3107,8 +3130,7 @@ _print_bundle_summary() {
   list="$(tar -tzf "$b" 2>/dev/null)" || return 0
   if printf '%s\n' "$list" | grep -q '^snap2/'; then
     items="paired snapshot ✓"
-  elif printf '%s\n' "$list" | grep -Eq '^mysql_global_status_[^/]*\.json$' \
-       && ! printf '%s\n' "$list" | grep -Eq '^mysql_global_status_time_series_[^/]*\.json$'; then
+  elif printf '%s\n' "$list" | grep -Eq '^mysql_global_status_[^/]*\.json$'; then
     items="one-time snapshot ✓"
   else
     items="one-time snapshot ✗"
@@ -3352,23 +3374,35 @@ bundle_session_artifacts() {
 
   [ "${#files[@]}" -gt 0 ] || return 0
 
-  state_init "$dir" 2>/dev/null || true
-  local session_id host_tag
-  session_id="$(state_get session_id)"
-  [ -z "$session_id" ] && session_id="$(timestamp)"
-  host_tag="$(state_get host_used)"
-  [ -z "$host_tag" ] && host_tag="${HOSTNAME_FILE:-mysql}"
-
-  local bundle="$dir/mysql_collector_${host_tag}_${session_id}.tar.gz"
+  local bundle="$dir/mysql_collector_${_host_tag}_${_session_id}.tar.gz"
 
   local stage
-  stage="$(mktemp -d "${dir}/_session.XXXXXX")" || return 0
+  if ! stage="$(mktemp -d "${dir}/_session.XXXXXX")"; then
+    printf '\n  %s✗ the bundle could not be written%s — loose files kept in %s\n\n' \
+      "$C_RED" "$C_RESET" "$dir" >&2
+    return 3
+  fi
   if [ -f "$bundle" ]; then
     tar -xzf "$bundle" -C "$stage" 2>/dev/null || true
   fi
   local -a copied=()
+  local _kind _old
   for base in "${files[@]}"; do
-    cp -p "$dir/$base" "$stage/$base" 2>/dev/null && copied+=("$base")
+    if ! { cp -p "$dir/$base" "$stage/.$base.tmp" 2>/dev/null \
+           && mv -f "$stage/.$base.tmp" "$stage/$base" 2>/dev/null; }; then
+      rm -f "$stage/.$base.tmp"
+      continue
+    fi
+    copied+=("$base")
+    for _kind in mysql_global_status_ mysql_global_variables_ mysql_checks_ \
+                 mysql_innodb_engine_ mysql_security_ mysql_schema_ mysql_top_queries_; do
+      case "$base" in "$_kind"*) ;; *) continue ;; esac
+      for _old in "$stage/$_kind"*.json; do
+        [ -f "$_old" ] || continue
+        case "${_old##*/}" in "$base"|*time_series*) continue ;; esac
+        rm -f "$_old"
+      done
+    done
   done
 
   local -a staged=()
@@ -3397,7 +3431,9 @@ bundle_session_artifacts() {
     return 0
   fi
   rm -rf "$stage"
-  return 0
+  printf '\n  %s✗ the bundle could not be written%s — loose files kept in %s\n\n' \
+    "$C_RED" "$C_RESET" "$dir" >&2
+  return 3
 }
 
 TS_OUTPUT_DIR=""
@@ -3408,6 +3444,7 @@ TS_STATEFILE=""
 TS_FINALIZED=0
 TS_STOP=0
 TS_FILES_FOR_TAR=()
+TS_SETUP_FAILED=0
 
 _loose_audit_files() {
   local dir="$1" f
@@ -3425,6 +3462,12 @@ ts_finalize() {
   TS_FINALIZED=1
   TS_STOP=1
 
+  if [ "${TS_SETUP_FAILED:-0}" = 1 ]; then
+    rm -f "$TS_NDJSON_PATH"
+    _ts_release
+    return 0
+  fi
+
   if [ -n "$TS_NDJSON_PATH" ] && [ -f "$TS_NDJSON_PATH" ]; then
     gzip -f "$TS_NDJSON_PATH" 2>/dev/null || true
     TS_FILES_FOR_TAR+=("$(basename "$TS_NDJSON_PATH").gz")
@@ -3432,7 +3475,8 @@ ts_finalize() {
 
   if [ -n "$TS_OUTPUT_DIR" ] && [ -n "$TS_TIMESTAMP" ]; then
     local _top_path="$TS_OUTPUT_DIR/mysql_top_queries_time_series_${TS_HOST_TAG:-mysql}_${TS_TIMESTAMP}.json"
-    if write_top_queries_json "$_top_path" 2>/dev/null && [ -f "$_top_path" ]; then
+    if [ ! -f "$TS_OUTPUT_DIR/.mc_abort" ] \
+       && { write_top_queries_json "$_top_path" 2>/dev/null; [ $? -ne 1 ]; } && [ -f "$_top_path" ]; then
       TS_FILES_FOR_TAR+=("$(basename "$_top_path")")
     fi
     local _inn_path="$TS_OUTPUT_DIR/mysql_innodb_engine_time_series_${TS_HOST_TAG:-mysql}_${TS_TIMESTAMP}.json"
@@ -3485,6 +3529,10 @@ ts_finalize() {
     fi
   fi
 
+  _ts_release
+}
+
+_ts_release() {
   release_pidfile "$TS_PIDFILE"
   [ -n "$TS_STATEFILE" ] && [ -f "$TS_STATEFILE" ] && rm -f "$TS_STATEFILE"
   if [ "$CLEANUP_SELF_CRED" = "1" ] && [ -n "${CONN_DEFAULTS_FILE:-}" ]; then
@@ -3494,6 +3542,7 @@ ts_finalize() {
       rm -rf "$cnf_dir"
     fi
   fi
+  return 0
 }
 
 ts_handle_signal() {
@@ -3665,15 +3714,16 @@ run_timeseries_mode() {
   TS_STATEFILE="$TS_OUTPUT_DIR/mysql_collector_time_series_${TS_HOST_TAG}_${TS_TIMESTAMP}.state"
 
   acquire_pidfile "$TS_PIDFILE" || return 1
+  rm -f "$TS_OUTPUT_DIR/.mc_abort"
   write_state_file "$TS_STATEFILE"
 
   trap 'ts_finalize' EXIT
   trap 'ts_handle_signal' INT TERM HUP
 
   printf '  %s[setup 1/2]%s collecting global variables...\n' "$C_DIM" "$C_RESET" >&2
-  write_global_variables_json "$f_vars" || return 1
+  write_global_variables_json "$f_vars" || { rm -f "$f_vars"; TS_SETUP_FAILED=1; return 1; }
   printf '  %s[setup 2/2]%s collecting perf + version checks...\n' "$C_DIM" "$C_RESET" >&2
-  write_checks_json "$f_checks" || { rm -f "$f_checks"; return 1; }
+  write_checks_json "$f_checks" || { rm -f "$f_vars" "$f_checks"; TS_SETUP_FAILED=1; return 1; }
 
   TS_FILES_FOR_TAR=("$(basename "$f_vars")" "$(basename "$f_checks")")
 
@@ -4266,7 +4316,7 @@ scan_output_dir() {
   local f best_one="" best_ts=""
   for f in "$dir"/mysql_collector_*.tar.gz; do
     [ -f "$f" ] || continue
-    if [[ "${f##*/}" == *time_series* ]] || [[ "${f##*/}" == *timeseries* ]]; then
+    if [[ "${f##*/}" == *time_series* ]]; then
       if [ -z "$best_ts" ] || [ "$f" -nt "$best_ts" ]; then
         best_ts="$f"
       fi
@@ -4309,8 +4359,6 @@ scan_output_dir() {
         fi
       elif [[ "$f" == *_pair_* ]]; then
         ACTIVE_RUN_KIND="pair"
-      else
-        ACTIVE_RUN_KIND="one_time"
       fi
       break
     fi
@@ -4649,7 +4697,7 @@ populate_menu_metadata() {
     ts_meta="last: $LAST_TIMESERIES_TS  ($LAST_TIMESERIES_SIZE)"
   elif [ -n "$ts_done" ]; then
     ts_dot="${C_GREEN}●${C_RESET}"
-    ts_meta="last: $ts_done  (in unified bundle)"
+    ts_meta="last: $(_fmt_local_ts "$ts_done")  (in unified bundle)"
   else
     ts_dot="${C_DIM}○${C_RESET}"
     ts_meta="not run yet"
@@ -5173,13 +5221,15 @@ ask_about_active_run() {
         bundle="$out_dir/mysql_collector_${stem}.tar.gz"
       fi
 
-      printf '\n  %s✓ sampler stopped and bundle packaged%s\n' "$C_GREEN" "$C_RESET" >&2
-      printf '       samples:  %s\n' "$count" >&2
       if [ -n "$bundle" ] && [ -f "$bundle" ]; then
         local sz; sz=$(file_size_human "$bundle")
+        printf '\n  %s✓ sampler stopped and bundle packaged%s\n' "$C_GREEN" "$C_RESET" >&2
+        printf '       samples:  %s\n' "$count" >&2
         printf '       bundle:   %s%s%s   (%s)\n' "$C_GREEN" "$bundle" "$C_RESET" "$sz" >&2
       else
-        printf '       location: %s%s%s\n' "$C_GREEN" "$out_dir" "$C_RESET" >&2
+        printf '\n  %s✓ sampler stopped%s — %s✗ no bundle was built%s\n' "$C_GREEN" "$C_RESET" "$C_RED" "$C_RESET" >&2
+        printf '       samples:  %s\n' "$count" >&2
+        printf '       files kept in %s; [6] tries again\n' "$out_dir" >&2
       fi
       printf '\n  %sReturning to main menu. You can re-run, view recent runs, or quit.%s\n\n' "$C_DIM" "$C_RESET" >&2
       scan_output_dir
@@ -5194,10 +5244,13 @@ ask_about_active_run() {
 
 _delete_prior_bundles_for_kind() {
   local dir="$1" kind="$2"
-  local count=0 f stem h
+  local count=0 f stem h nl=$'\n'
   for f in "$dir"/mysql_collector_*.tar.gz; do
     [ -f "$f" ] || continue
-    case "$f" in
+    if [ -n "${3:-}" ]; then
+      case "$nl$3$nl" in *"$nl$f$nl"*) ;; *) continue ;; esac
+    fi
+    case "${f##*/}" in
       *_pair_*) continue ;;
     esac
     if [ "$kind" = "time_series" ]; then
@@ -5211,7 +5264,7 @@ _delete_prior_bundles_for_kind() {
       esac
       local _extra
       _extra="$(tar -tzf "$f" 2>/dev/null \
-                | grep -m1 -E 'time_series|mysql_security_|mysql_schema_|mysql_top_queries_' || true)"
+                | grep -m1 -E 'time_series|mysql_security_|mysql_schema_|mysql_top_queries_|^snap1/' || true)"
       if [ -n "$_extra" ]; then
         printf '  %s→ keeping %s (session bundle — also holds time-series/audit data)%s\n' \
           "$C_DIM" "$(basename "$f")" "$C_RESET" >&2
@@ -5244,10 +5297,12 @@ _bundle_extra_contents() {
 
 RERUN_NOTE=""
 RERUN_PENDING=0
+RERUN_PRIOR=""
 confirm_rerun() {
   scan_output_dir
   state_init "${OUTPUT_DIR:-$PWD}" 2>/dev/null || true
   RERUN_NOTE=""; RERUN_PENDING=0
+  RERUN_PRIOR=$(printf '%s\n' "${OUTPUT_DIR:-$PWD}"/mysql_collector_*.tar.gz)
   case "$1" in
     one_time)
       [ -n "${STATE_ONE_TIME_COMPLETED_AT:-}" ] || return 0
@@ -5279,7 +5334,7 @@ _apply_rerun_removal() {
     *) return 0 ;;
   esac
   RERUN_PENDING=0
-  removed=$(_delete_prior_bundles_for_kind "${OUTPUT_DIR:-$PWD}" "$kind")
+  removed=$(_delete_prior_bundles_for_kind "${OUTPUT_DIR:-$PWD}" "$kind" "$RERUN_PRIOR")
   [ "${removed:-0}" -gt 0 ] 2>/dev/null && \
     printf '  %s✓ removed the previous %s bundle%s\n' "$C_GREEN" "$label" "$C_RESET" >&2
   return 0
@@ -5334,8 +5389,8 @@ show_server_info() {
   tlsver=$(mysql_query "SHOW SESSION STATUS LIKE 'Ssl_version'" 2>/dev/null | awk '{print $2}')
   case "$ro" in 1|ON) ro="ON" ;; 0|OFF) ro="OFF" ;; *) ro="?" ;; esac
   if rs=$(mysql_query "SHOW REPLICA STATUS\\G" 2>/dev/null); then
-    src=$(printf '%s\n' "$rs" | sed -n 's/^ *\(Source\|Master\)_Host: *//p' | head -1)
-    lag=$(printf '%s\n' "$rs" | sed -n 's/^ *Seconds_Behind_\(Source\|Master\): *//p' | head -1)
+    src=$(printf '%s\n' "$rs" | sed -nE 's/^ *(Source|Master)_Host: *//p' | head -1)
+    lag=$(printf '%s\n' "$rs" | sed -nE 's/^ *Seconds_Behind_(Source|Master): *//p' | head -1)
     if [ -n "$src" ]; then
       role="replica of $src · lag ${lag:-?}${lag:+s}"
       [ "$lag" = "NULL" ] && role="replica of $src · replication stopped"
@@ -5651,15 +5706,22 @@ _handle_oneshot_fresh() {
   case "$mode" in
     single)
       echo "" >&2
-      _apply_rerun_removal
-      run_oneshot_mode || printf '%s(one-time run reported errors)%s\n' "$C_RED" "$C_RESET" >&2
+      if run_oneshot_mode; then
+        _apply_rerun_removal
+      else
+        RERUN_PENDING=0
+        printf '%s(one-time run reported errors)%s\n' "$C_RED" "$C_RESET" >&2
+      fi
       ;;
     pair)
       local dur; dur=$(prompt_pair_duration)
-      [ "$dur" = "cancel" ] && return 2
-      _apply_rerun_removal
-      run_oneshot_pair_start "$dur" || \
+      [ "$dur" = "cancel" ] && { RERUN_PENDING=0; return 2; }
+      if run_oneshot_pair_start "$dur"; then
+        _apply_rerun_removal
+      else
+        RERUN_PENDING=0
         printf '%s(pair start failed)%s\n' "$C_RED" "$C_RESET" >&2
+      fi
       ;;
     cancel|*) return 2 ;;
   esac
@@ -5805,7 +5867,7 @@ _pair_snap1_as_oneshot() {
   state_init "$d" 2>/dev/null || true
   host="$(state_get host_used)"; [ -n "$host" ] || host="$(basename "$d")"
   ts="$(timestamp)"
-  for stem in global_status global_variables checks; do
+  for stem in global_status global_variables checks innodb_engine; do
     [ -f "$d/snap1/mysql_${stem}.json" ] && mv -f "$d/snap1/mysql_${stem}.json" "$d/mysql_${stem}_${host}_${ts}.json"
   done
   rm -rf "$d/snap1" "$d/auth.cnf"
@@ -5820,7 +5882,7 @@ abort_collector() {
 
   printf '\n  %s→ no more DB queries will be issued%s\n' "$C_DIM" "$C_RESET" >&2
 
-  local pid_path killed_any=0 sub
+  local killed_any=0 sub
   _abort_kill_dir() {
     local d="${1%/}" pp cand
     for pp in "$d"/mysql_collector_time_series_*.pid; do
@@ -5828,6 +5890,7 @@ abort_collector() {
       cand=$(cat "$pp" 2>/dev/null || true)
       if [ -n "$cand" ] && collector_pid "$cand"; then
         printf '  %s→ SIGTERM ts sampler pid %s%s\n' "$C_DIM" "$cand" "$C_RESET" >&2
+        : > "$d/.mc_abort" 2>/dev/null || true
         kill -TERM "$cand" 2>/dev/null || true
         killed_any=1
       fi
@@ -6205,7 +6268,28 @@ run_schema_audit() {
     1|ON) printf '  %scapturing top-30 query digests...%s\n' "$C_DIM" "$C_RESET" >&2 ;;
     *)    printf '  %s%-64s %s– skipped (performance_schema OFF)%s\n' "$C_DIM" "top-30 query digests" "$C_DIM" "$C_RESET" >&2 ;;
   esac
-  write_top_queries_json "$f_top" || true
+  local _top_rc=0 _p
+  write_top_queries_json "$f_top" || _top_rc=$?
+  if [ "$_top_rc" -eq 0 ]; then
+    _drop_prior_audits "$out_dir" mysql_top_queries "$f_top"
+  else
+    for _p in "$out_dir"/mysql_top_queries_*.json; do
+      [ -f "$_p" ] && [ "$_p" != "$f_top" ] || continue
+      case "${_p##*/}" in *time_series*) continue ;; esac
+      rm -f "$f_top"; break
+    done
+    if [ -f "$f_top" ]; then
+      state_init "$out_dir" 2>/dev/null || true
+      local _sid _sh _sb
+      _sid="$(state_get session_id)"
+      _sh="$(state_get host_used)"; [ -n "$_sh" ] || _sh="${HOSTNAME_FILE:-mysql}"
+      _sb="$out_dir/mysql_collector_${_sh}_${_sid}.tar.gz"
+      if [ -n "$_sid" ] && [ -f "$_sb" ] \
+         && [ "$(tar -tzf "$_sb" 2>/dev/null | grep -c '^mysql_top_queries_' || true)" -gt 0 ]; then
+        rm -f "$f_top"
+      fi
+    fi
+  fi
 
   _schema_audit_record "$out_dir" "$file" "$timeout_sec"
   return 0
@@ -6325,7 +6409,8 @@ _schema_audit_show_completion() {
           for prior in "$out_dir2"/mysql_schema_*.json; do
             [ -f "$prior" ] || continue
             case "${prior##*/}" in *time_series*) continue ;; esac
-            if [ -z "$prior_saved" ] && [ -n "$reuse_csv" ]; then
+            if [ -z "$prior_saved" ] && [ -n "$reuse_csv" ] \
+               && command -v python3 >/dev/null 2>&1; then
               prior_saved="$out_dir2/.schema_prior_$$.json"
               cp -p "$prior" "$prior_saved" 2>/dev/null || prior_saved=""
             fi
@@ -6419,6 +6504,7 @@ interactive_menu() {
 
   local choice
   while true; do
+    RERUN_PENDING=0; RERUN_NOTE=""
     if [ -t 0 ]; then
       :
     else
@@ -6441,7 +6527,7 @@ interactive_menu() {
         _ot_pid="$(state_get one_time_pair_pid 2>/dev/null || true)"
         if ! { [ -n "$_ot_pid" ] && kill -0 "$_ot_pid" 2>/dev/null; } \
            && ! { [ -d "${OUTPUT_DIR:-$PWD}/snap1" ] && [ -z "$(state_get one_time_completed_at)" ]; }; then
-          confirm_rerun one_time || continue
+          confirm_rerun one_time
         fi
         local _oa_rc=0
         handle_oneshot_action || _oa_rc=$?
@@ -6526,7 +6612,7 @@ interactive_menu() {
           press_enter
           continue
         fi
-        confirm_rerun time_series || continue
+        confirm_rerun time_series
         if prompt_timeseries_config; then
           if launch_background_sampler "$INTERVAL_RAW" "$DURATION_RAW"; then
             _apply_rerun_removal
@@ -6750,7 +6836,7 @@ interactive_menu() {
             if collector_pid "$target_pid"; then
               printf '\n  %s→ stopping sampler%s  pid %s\n' "$C_YELLOW" "$C_RESET" "$target_pid" >&2
               _stop_sampler "$target_pid"
-              printf '  %s✓ sampler stopped; bundle saved%s\n' "$C_GREEN" "$C_RESET" >&2
+              printf '  %s✓ sampler stopped%s\n' "$C_GREEN" "$C_RESET" >&2
             else
               printf '\n  %s✓ sampler had already completed; bundle is on disk%s\n' "$C_GREEN" "$C_RESET" >&2
             fi
