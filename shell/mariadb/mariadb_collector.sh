@@ -2529,9 +2529,12 @@ pair_finalize_now() {
       printf '  %s⚠ bg finalizer did not exit within 90s — killing%s\n' \
         "$C_YELLOW" "$C_RESET" >&2
       kill -KILL "$pid" 2>/dev/null || true
-      rm -f "$out_dir/auth.cnf"
       [ -n "$pidfile" ] && rm -f "$pidfile"
-      state_set "one_time_pair_pid=" "one_time_pair_pidfile="
+      _state_load 2>/dev/null || true
+      if [ "$(state_get one_time_pair_pid)" = "$pid" ]; then
+        rm -f "$out_dir/auth.cnf"
+        state_set "one_time_pair_pid=" "one_time_pair_pidfile="
+      fi
     fi
   else
     printf '  %s⚠ background scheduler not running — taking snap 2 inline%s\n' \
@@ -3357,7 +3360,11 @@ bundle_session_artifacts() {
   local -a copied=()
   local _kind _old
   for base in "${files[@]}"; do
-    cp -p "$dir/$base" "$stage/$base" 2>/dev/null || continue
+    if ! { cp -p "$dir/$base" "$stage/.$base.tmp" 2>/dev/null \
+           && mv -f "$stage/.$base.tmp" "$stage/$base" 2>/dev/null; }; then
+      rm -f "$stage/.$base.tmp"
+      continue
+    fi
     copied+=("$base")
     for _kind in mysql_global_status_ mysql_global_variables_ mysql_checks_ \
                  mysql_innodb_engine_ mysql_security_ mysql_schema_ mysql_top_queries_; do
@@ -6339,7 +6346,8 @@ _schema_audit_show_completion() {
           for prior in "$out_dir2"/mysql_schema_*.json; do
             [ -f "$prior" ] || continue
             case "${prior##*/}" in *time_series*) continue ;; esac
-            if [ -z "$prior_saved" ] && [ -n "$reuse_csv" ]; then
+            if [ -z "$prior_saved" ] && [ -n "$reuse_csv" ] \
+               && command -v python3 >/dev/null 2>&1; then
               prior_saved="$out_dir2/.schema_prior_$$.json"
               cp -p "$prior" "$prior_saved" 2>/dev/null || prior_saved=""
             fi
