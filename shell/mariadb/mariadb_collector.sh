@@ -268,11 +268,7 @@ _acquire_pidfile_locked() {
     fi
   fi
 
-  local kind_prefix
-  case "$pidfile" in
-    *_time_series_*) kind_prefix="mysql_collector_time_series_" ;;
-    *)               kind_prefix="mysql_collector_" ;;
-  esac
+  local kind_prefix="mysql_collector_time_series_"
   local f other_pid
   for f in "$dir"/"$kind_prefix"*.pid; do
     [ -f "$f" ] || continue
@@ -1691,16 +1687,14 @@ SELECT JSON_OBJECT(
   )
   local n="${#queries[@]}"
   local idx=0 entry name label varname sql start_ts end_ts elapsed
-  local val rc
+  local val
   local r_tables_combined="" r_tables_without_primary_keys="" r_auto_increment_usage=""
   local r_full_table_scans="" r_unused_indexes="" r_redundant_indexes="" r_tables_near_index_limit=""
   local r_tables_near_column_limit="" r_triggers="" r_foreign_keys=""
   local engine_expr schemas_expr top_tables_expr frag_expr idx_gt_data_expr large_tables_expr
 
   SCHEMA_AUDIT_STOP=0
-  SCHEMA_AUDIT_INT_COUNT=0
   _schema_audit_on_int() {
-    SCHEMA_AUDIT_INT_COUNT=$((SCHEMA_AUDIT_INT_COUNT + 1))
     if [ "$SCHEMA_AUDIT_STOP" -eq 0 ]; then
       SCHEMA_AUDIT_STOP=1
       printf '\n  %s⚠ stopping after current query — remaining steps will be skipped.%s\n' \
@@ -1783,7 +1777,6 @@ SELECT JSON_OBJECT(
       "$C_DIM" "$idx" "$progress_total" "$C_RESET" "$C_BOLD" "$label" "$C_RESET" >&2
     start_ts=$SECONDS
     val=$(sql_value_from_query "$sql" "$name")
-    rc=$?
     end_ts=$SECONDS
     elapsed=$((end_ts - start_ts))
 
@@ -3106,8 +3099,7 @@ _print_bundle_summary() {
   list="$(tar -tzf "$b" 2>/dev/null)" || return 0
   if printf '%s\n' "$list" | grep -q '^snap2/'; then
     items="paired snapshot ✓"
-  elif printf '%s\n' "$list" | grep -Eq '^mysql_global_status_[^/]*\.json$' \
-       && ! printf '%s\n' "$list" | grep -Eq '^mysql_global_status_time_series_[^/]*\.json$'; then
+  elif printf '%s\n' "$list" | grep -Eq '^mysql_global_status_[^/]*\.json$'; then
     items="one-time snapshot ✓"
   else
     items="one-time snapshot ✗"
@@ -3351,14 +3343,7 @@ bundle_session_artifacts() {
 
   [ "${#files[@]}" -gt 0 ] || return 0
 
-  state_init "$dir" 2>/dev/null || true
-  local session_id host_tag
-  session_id="$(state_get session_id)"
-  [ -z "$session_id" ] && session_id="$(timestamp)"
-  host_tag="$(state_get host_used)"
-  [ -z "$host_tag" ] && host_tag="${HOSTNAME_FILE:-mysql}"
-
-  local bundle="$dir/mysql_collector_${host_tag}_${session_id}.tar.gz"
+  local bundle="$dir/mysql_collector_${_host_tag}_${_session_id}.tar.gz"
 
   local stage
   if ! stage="$(mktemp -d "${dir}/_session.XXXXXX")"; then
@@ -4268,7 +4253,7 @@ scan_output_dir() {
   local f best_one="" best_ts=""
   for f in "$dir"/mysql_collector_*.tar.gz; do
     [ -f "$f" ] || continue
-    if [[ "${f##*/}" == *time_series* ]] || [[ "${f##*/}" == *timeseries* ]]; then
+    if [[ "${f##*/}" == *time_series* ]]; then
       if [ -z "$best_ts" ] || [ "$f" -nt "$best_ts" ]; then
         best_ts="$f"
       fi
@@ -4311,8 +4296,6 @@ scan_output_dir() {
         fi
       elif [[ "$f" == *_pair_* ]]; then
         ACTIVE_RUN_KIND="pair"
-      else
-        ACTIVE_RUN_KIND="one_time"
       fi
       break
     fi
@@ -4651,7 +4634,7 @@ populate_menu_metadata() {
     ts_meta="last: $LAST_TIMESERIES_TS  ($LAST_TIMESERIES_SIZE)"
   elif [ -n "$ts_done" ]; then
     ts_dot="${C_GREEN}●${C_RESET}"
-    ts_meta="last: $ts_done  (in unified bundle)"
+    ts_meta="last: $(_fmt_local_ts "$ts_done")  (in unified bundle)"
   else
     ts_dot="${C_DIM}○${C_RESET}"
     ts_meta="not run yet"
@@ -5836,7 +5819,7 @@ abort_collector() {
 
   printf '\n  %s→ no more DB queries will be issued%s\n' "$C_DIM" "$C_RESET" >&2
 
-  local pid_path killed_any=0 sub
+  local killed_any=0 sub
   _abort_kill_dir() {
     local d="${1%/}" pp cand
     for pp in "$d"/mysql_collector_time_series_*.pid; do
@@ -6473,7 +6456,7 @@ interactive_menu() {
         _ot_pid="$(state_get one_time_pair_pid 2>/dev/null || true)"
         if ! { [ -n "$_ot_pid" ] && kill -0 "$_ot_pid" 2>/dev/null; } \
            && ! { [ -d "${OUTPUT_DIR:-$PWD}/snap1" ] && [ -z "$(state_get one_time_completed_at)" ]; }; then
-          confirm_rerun one_time || continue
+          confirm_rerun one_time
         fi
         local _oa_rc=0
         handle_oneshot_action || _oa_rc=$?
@@ -6558,7 +6541,7 @@ interactive_menu() {
           press_enter
           continue
         fi
-        confirm_rerun time_series || continue
+        confirm_rerun time_series
         if prompt_timeseries_config; then
           if launch_background_sampler "$INTERVAL_RAW" "$DURATION_RAW"; then
             _apply_rerun_removal
