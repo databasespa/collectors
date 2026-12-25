@@ -2146,6 +2146,7 @@ SELECT JSON_OBJECT(
       val="JSON_OBJECT('count', NULL, 'not_applicable', 'SHA1() unavailable or probe failed')"
     else
       case "$var" in s_*) sql="${q_users_template//\{SUBQUERY\}/$sql}" ;; esac
+      sql="SET STATEMENT group_concat_max_len=4294967295 FOR $sql"
       val=$(sql_value_from_query "$sql" "$key") || return 1
       SEC_AUDIT_TOTAL=$((SEC_AUDIT_TOTAL + 1))
       case "$val" in
