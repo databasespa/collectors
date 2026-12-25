@@ -40,7 +40,9 @@ The connection wizard opens when none of `--host`, `--socket`,
 and asks for the password. With `--mode`, give one of them: without one the
 collector exits instead of opening the wizard. With CLI flags there is no
 prompt: the password comes from `MYSQL_PWD`, `--defaults-file` or
-`--login-path` (an option file or login path is safer).
+`--login-path` (an option file or login path is safer). `--attach` is the
+exception: it skips the wizard but always asks for the password, so it needs a
+terminal.
 
 Run `./mysql_collector.sh --help` for every option.
 
