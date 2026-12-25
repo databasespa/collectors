@@ -578,7 +578,7 @@ ssl_client_opts() {
 CONN_OVERRIDES=" "
 _MYSQL_ARGS=()
 _build_mysql_arg_array() {
-  local opt field val configured=0
+  local opt field val configured=0 raw="${1:-0}"
   _MYSQL_ARGS=()
   client_is_mariadb || true
   if [ -n "$CONN_DEFAULTS_FILE" ]; then
@@ -593,7 +593,7 @@ _build_mysql_arg_array() {
     if [ "$configured" = 1 ]; then
       case "$CONN_OVERRIDES" in *" $opt "*) ;; *) continue ;; esac
     fi
-    if [ "$opt" = ssl-mode ]; then
+    if [ "$opt" = ssl-mode ] && [ "$raw" != 1 ]; then
       local _o
       while IFS= read -r _o; do _MYSQL_ARGS+=("--$_o"); done < <(ssl_client_opts "$val")
       continue
@@ -610,7 +610,7 @@ build_mysql_args() {
 
 _child_overrides() {
   local opt
-  _build_mysql_arg_array
+  _build_mysql_arg_array 1
   for opt in ${_MYSQL_ARGS[@]+"${_MYSQL_ARGS[@]}"}; do
     case "$opt" in --defaults-file=*) ;; *) child_args+=("$opt") ;; esac
   done
@@ -1294,7 +1294,7 @@ write_top_queries_json() {
     return 2
   fi
 
-  local sql="SELECT IFNULL((
+  local sql="SET STATEMENT max_statement_time=60 FOR SELECT IFNULL((
 SELECT JSON_ARRAYAGG(JSON_OBJECT(
     'schema',             schema_name,
     'digest',             digest,
@@ -1475,10 +1475,10 @@ write_schema_json() {
 
   local user_schemas="NOT IN ('information_schema','mysql','performance_schema','sys','mysql_innodb_cluster_metadata')"
   local sys_filter="TABLE_SCHEMA $user_schemas" sys_obj_filter="object_schema $user_schemas"
-  local TO="SET STATEMENT max_statement_time=${timeout_sec} FOR"
+  local TO_LIST="SET STATEMENT max_statement_time=${timeout_sec}, group_concat_max_len=4294967295 FOR"
 
   local q_tables_combined="
-$TO
+$TO_LIST
 WITH t AS (
   SELECT TABLE_SCHEMA, TABLE_NAME, ENGINE, TABLE_ROWS,
          DATA_LENGTH, INDEX_LENGTH, DATA_FREE, CREATE_OPTIONS
@@ -1589,7 +1589,7 @@ SELECT JSON_OBJECT(
                      WHERE s.TABLE_SCHEMA = a.TABLE_SCHEMA AND s.TABLE_NAME = a.TABLE_NAME
                        AND s.NON_UNIQUE = 0)"
   local q_no_pk="
-$TO
+$TO_LIST
 SELECT JSON_OBJECT(
   'count', (SELECT COUNT(*) FROM ($no_pk_list) c),
   'rows', (SELECT IFNULL(JSON_ARRAYAGG(JSON_OBJECT(
@@ -1599,7 +1599,7 @@ SELECT JSON_OBJECT(
                  LIMIT 200) l));"
 
   local q_auto_inc="
-$TO
+$TO_LIST
 SELECT IFNULL((SELECT JSON_ARRAYAGG(JSON_OBJECT(
   'table_schema',      table_schema,
   'table_name',        table_name,
@@ -1621,7 +1621,7 @@ FROM (
   FROM sys.x\$schema_tables_with_full_table_scans
   WHERE $sys_obj_filter"
   local q_full_scans="
-$TO
+$TO_LIST
 SELECT JSON_OBJECT(
   'count', (SELECT COUNT(*) FROM ($full_scans_list) c),
   'rows', (SELECT IFNULL(JSON_ARRAYAGG(JSON_OBJECT(
@@ -1631,7 +1631,6 @@ SELECT JSON_OBJECT(
                  ORDER BY rows_full_scanned DESC
                  LIMIT 200) l));"
 
-  local TO_LIST="SET STATEMENT max_statement_time=${timeout_sec}, group_concat_max_len=4294967295 FOR"
   local q_unused="
 $TO_LIST
 SELECT JSON_OBJECT(
@@ -1692,7 +1691,7 @@ SELECT JSON_OBJECT(
 FROM ($near_col_list) x;"
 
   local q_triggers="
-$TO
+$TO_LIST
 SELECT JSON_OBJECT(
   'count', (SELECT COUNT(*) FROM information_schema.TRIGGERS
             WHERE TRIGGER_SCHEMA $user_schemas),
@@ -1708,7 +1707,7 @@ SELECT JSON_OBJECT(
                  LIMIT 200) t));"
 
   local q_foreign_keys="
-$TO
+$TO_LIST
 SELECT JSON_OBJECT(
   'count', (SELECT COUNT(*) FROM (SELECT 1 FROM information_schema.KEY_COLUMN_USAGE
                                    WHERE TABLE_SCHEMA $user_schemas AND REFERENCED_TABLE_NAME IS NOT NULL
@@ -2466,7 +2465,9 @@ run_oneshot_pair_start() {
   fi
   if [ -n "${CONN_DEFAULTS_FILE:-}" ] && [ -f "$CONN_DEFAULTS_FILE" ]; then
     if ! (umask 077; set -C; cat "$CONN_DEFAULTS_FILE" > "$persistent_cnf"); then
-      echo 'Could not save pair credentials. Snap 1 is retained.' >&2
+      rm -f "$persistent_cnf"
+      rm -rf "$out_dir/snap1"
+      echo 'Could not save pair credentials. Snap 1 was removed.' >&2
       return 1
     fi
   else
@@ -2482,7 +2483,8 @@ run_oneshot_pair_start() {
     "one_time_completed_at=" \
     "one_time_pair_restart_warning="; then
     rm -f "$persistent_cnf"
-    echo 'Could not record the pair. The first snapshot is retained.' >&2
+    rm -rf "$out_dir/snap1"
+    echo 'Could not record the pair. Snap 1 was removed.' >&2
     return 1
   fi
 
@@ -2501,12 +2503,14 @@ run_oneshot_pair_start() {
       > "$out_dir/pair_finalizer.log" 2>&1 &
   local pid=$!
   disown 2>/dev/null || true
+  state_set "one_time_pair_pid=$pid" "one_time_pair_pidfile=$pidfile" || true
 
   local attempt
   for ((attempt=0; attempt<300; attempt++)); do
     if [ -s "$pidfile" ] && [ "$(cat "$pidfile")" = "$pid" ]; then break; fi
     if ! kill -0 "$pid" 2>/dev/null; then
       rm -f "$persistent_cnf"
+      state_set "one_time_pair_pid=" "one_time_pair_pidfile=" || true
       echo "Scheduler exited. See $out_dir/pair_finalizer.log" >&2
       return 1
     fi

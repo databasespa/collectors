@@ -1243,7 +1243,7 @@ write_top_queries_json() {
     return 2
   fi
 
-  local sql="SELECT IFNULL((
+  local sql="SELECT /*+ MAX_EXECUTION_TIME(60000) */ IFNULL((
 SELECT JSON_ARRAYAGG(JSON_OBJECT(
     'schema',             schema_name,
     'digest',             digest,
@@ -2475,7 +2475,9 @@ run_oneshot_pair_start() {
   fi
   if [ -n "${CONN_DEFAULTS_FILE:-}" ] && [ -f "$CONN_DEFAULTS_FILE" ]; then
     if ! (umask 077; set -C; cat "$CONN_DEFAULTS_FILE" > "$persistent_cnf"); then
-      echo 'Could not save pair credentials. Snap 1 is retained.' >&2
+      rm -f "$persistent_cnf"
+      rm -rf "$out_dir/snap1"
+      echo 'Could not save pair credentials. Snap 1 was removed.' >&2
       return 1
     fi
   else
@@ -2491,7 +2493,8 @@ run_oneshot_pair_start() {
     "one_time_completed_at=" \
     "one_time_pair_restart_warning="; then
     rm -f "$persistent_cnf"
-    echo 'Could not record the pair. The first snapshot is retained.' >&2
+    rm -rf "$out_dir/snap1"
+    echo 'Could not record the pair. Snap 1 was removed.' >&2
     return 1
   fi
 
@@ -2510,12 +2513,14 @@ run_oneshot_pair_start() {
       > "$out_dir/pair_finalizer.log" 2>&1 &
   local pid=$!
   disown 2>/dev/null || true
+  state_set "one_time_pair_pid=$pid" "one_time_pair_pidfile=$pidfile" || true
 
   local attempt
   for ((attempt=0; attempt<300; attempt++)); do
     if [ -s "$pidfile" ] && [ "$(cat "$pidfile")" = "$pid" ]; then break; fi
     if ! kill -0 "$pid" 2>/dev/null; then
       rm -f "$persistent_cnf"
+      state_set "one_time_pair_pid=" "one_time_pair_pidfile=" || true
       echo "Scheduler exited. See $out_dir/pair_finalizer.log" >&2
       return 1
     fi

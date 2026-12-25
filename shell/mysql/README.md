@@ -35,9 +35,11 @@ run it.
     --ssl-mode=REQUIRED --mode=timeseries --interval=30s --duration=1h
 ```
 
-The connection wizard asks for the password. With CLI flags there is no
-prompt: the password comes from `MYSQL_PWD`, `--defaults-file` or
-`--login-path` (an option file or login path is safer).
+The connection wizard opens when none of `--host`, `--socket`,
+`--defaults-file` or `--login-path` is given (`--user` alone still opens it),
+and asks for the password. With CLI flags there is no prompt: the password
+comes from `MYSQL_PWD`, `--defaults-file` or `--login-path` (an option file
+or login path is safer).
 
 Run `./mysql_collector.sh --help` for every option.
 
@@ -100,7 +102,8 @@ Pair-mode bundles contain `snap1/` and `snap2/` folders.
 
 Everything is read with `SELECT` and `SHOW`; table rows are never read. Every
 file in the bundle is plain JSON, so you can open it and see exactly what you
-share.
+share. Time-series samples are gzipped (`.ndjson.gz`): `gzip -dc` shows one
+JSON record per line.
 
 ### Snapshot and time series (always)
 
@@ -127,7 +130,8 @@ seen.
 
 ### Security audit (menu `[3]`, only when you pick it)
 
-Each account check returns a count and up to 50 `user@host` names;
+Each account check returns a count and up to 50 `user@host` names
+(`remote_users_ssl` returns the count only);
 `priv_audit` lists every account it finds. Passwords and password hashes are
 never copied out: the comparisons run on the server. Built-in service
 accounts are left out; `--ignore-users=` changes the list.
@@ -164,7 +168,7 @@ System schemas (`mysql`, `sys`, `information_schema`, `performance_schema`,
 | Indexes larger than data | Tables whose indexes are larger than their data and at least 1 GB, with sizes |
 | Tables over 500 GB | Count, plus how many of them are partitioned |
 | Tables with full scans | Count, plus per table: rows read by full scans and their latency (first 200), from `sys` |
-| Unused indexes | Count, plus every index with no reads since startup (database, table, index), from `sys` |
+| Unused indexes | Count, plus every index with no reads since startup (database, table, index), from `sys`. Indexes whose names start with `fk_` are left out |
 | Redundant indexes | Count, plus every redundant index with the index that covers it and both column lists, from `sys` |
 | Tables with 40+ secondary indexes | Count, plus every such table with its secondary index count |
 | Tables with 800+ columns | Count, plus every such table with its column count |
@@ -205,7 +209,7 @@ the admin user usually has all of these already.
 | `--interval=SPEC`, `--duration=SPEC` | Sampling interval and total run time |
 | `--output-dir=PATH` | Where the bundle is written (default: current directory) |
 | `--ignore-users=CSV` | Accounts left out of the security audit |
-| `--redact` | Hash host names in JSON, file and folder names, and strip SQL text, client host/user and row data from deadlock and foreign-key captures |
+| `--redact` | Hash the server host name, the connection host and the security audit's account hosts in JSON, file and folder names, and strip SQL text, client host/user and row data from deadlock and foreign-key captures |
 | `--attach=PID-OR-DIR` | Return to a running sampler or a saved session |
 
 Environment: `MYSQL_PWD`, `MYSQL_HOST`, `NO_COLOR`.
@@ -214,8 +218,12 @@ Environment: `MYSQL_PWD`, `MYSQL_HOST`, `NO_COLOR`.
 
 - Read-only: only `SELECT`, `SHOW` and status queries.
 - Audits never run on their own.
-- `--redact` hashes host names and removes SQL text, client host/user and row
-  data from deadlock and foreign-key captures before you share a bundle.
+- `--redact` hashes the server host name (`hostname`, `report_host` and
+  where it appears in other variable values), the connection host and the
+  security audit's account hosts, and removes SQL text, client host/user and
+  row data from deadlock and foreign-key captures. Other values that can name
+  a host, such as `bind_address`, are kept: inspect the bundle before you
+  share it.
 - `--redact` does not hide database, table, index or column names: the schema
   audit lists them, and digest text in top queries can contain them.
 - Avoid `MYSQL_PWD` on shared hosts: it is visible in the process list.
