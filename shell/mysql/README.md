@@ -37,9 +37,10 @@ run it.
 
 The connection wizard opens when none of `--host`, `--socket`,
 `--defaults-file` or `--login-path` is given (`--user` alone still opens it),
-and asks for the password. With CLI flags there is no prompt: the password
-comes from `MYSQL_PWD`, `--defaults-file` or `--login-path` (an option file
-or login path is safer).
+and asks for the password. With `--mode`, give one of them: without one the
+collector exits instead of opening the wizard. With CLI flags there is no
+prompt: the password comes from `MYSQL_PWD`, `--defaults-file` or
+`--login-path` (an option file or login path is safer).
 
 Run `./mysql_collector.sh --help` for every option.
 

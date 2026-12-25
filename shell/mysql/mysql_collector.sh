@@ -868,6 +868,10 @@ mysql_session() {
     if command -v gtimeout >/dev/null 2>&1; then cmd=(gtimeout "$remaining" mysql)
     elif command -v timeout >/dev/null 2>&1; then cmd=(timeout "$remaining" mysql)
     fi
+  elif [ -n "${query_timeout:-}" ]; then
+    if command -v gtimeout >/dev/null 2>&1; then cmd=(gtimeout "$query_timeout" mysql)
+    elif command -v timeout >/dev/null 2>&1; then cmd=(timeout "$query_timeout" mysql)
+    fi
   fi
   _build_mysql_arg_array
   _MYSQL_ARGS+=("--connect-timeout=$connect" -A -s -N)
@@ -1273,7 +1277,7 @@ SELECT JSON_ARRAYAGG(JSON_OBJECT(
 ), JSON_ARRAY()) AS top_queries;"
 
   local payload rc
-  payload=$(mysql_query "$sql" 2>/dev/null); rc=$?
+  payload=$(query_timeout=90 mysql_query "$sql" 2>/dev/null); rc=$?
   if [ "$rc" -ne 0 ] || [ -z "$payload" ]; then
     printf '{"collected_at":"%s","perf_schema_enabled":true,"top_queries":null,"note":"digest query failed"}\n' \
       "$ts" > "$file"
@@ -2069,6 +2073,10 @@ SELECT JSON_OBJECT(
     IF(CURRENT_USER()='skip-grants user@skip-grants host','ON','OFF')),
   'general_log',        (SELECT VARIABLE_VALUE FROM performance_schema.global_variables WHERE VARIABLE_NAME='general_log'));"
 
+  local log_error_sql="(SELECT VARIABLE_VALUE FROM performance_schema.global_variables WHERE VARIABLE_NAME='log_error')"
+  if [ "$REDACT" = 1 ]; then
+    log_error_sql="REPLACE($log_error_sql, @@hostname, CONCAT('host-', LEFT(SHA2(@@hostname, 256), 12)))"
+  fi
   local q_config_audit="
 SELECT JSON_OBJECT(
   'test_schema_exists',     CAST(EXISTS(SELECT 1 FROM information_schema.SCHEMATA WHERE SCHEMA_NAME='test') AS UNSIGNED),
@@ -2080,7 +2088,7 @@ SELECT JSON_OBJECT(
     (SELECT IF(MAX(IF(VARIABLE_NAME='ssl_cert', VARIABLE_VALUE, NULL)) <> ''
                AND MAX(IF(VARIABLE_NAME='tls_version', VARIABLE_VALUE, NULL)) <> '', 'YES', 'DISABLED')
        FROM performance_schema.global_variables WHERE VARIABLE_NAME IN ('ssl_cert','tls_version'))),
-  'log_error',               (SELECT VARIABLE_VALUE FROM performance_schema.global_variables WHERE VARIABLE_NAME='log_error'),
+  'log_error',               $log_error_sql,
   'log_error_verbosity',     (SELECT VARIABLE_VALUE FROM performance_schema.global_variables WHERE VARIABLE_NAME='log_error_verbosity'),
   'port',                    (SELECT VARIABLE_VALUE FROM performance_schema.global_variables WHERE VARIABLE_NAME='port'),
   'skip_show_database',      (SELECT VARIABLE_VALUE FROM performance_schema.global_variables WHERE VARIABLE_NAME='skip_show_database'),
@@ -3849,6 +3857,8 @@ sweep_stale_pair_auth() {
     p="$(cat "$pp" 2>/dev/null || true)"
     if [ -n "$p" ] && collector_pid "$p"; then return 0; fi
   done
+  p="$(sed -n 's/^ *"one_time_pair_pid": *\([0-9][0-9]*\).*/\1/p' "$(state_path "$d")" 2>/dev/null | head -1)"
+  if [ -n "$p" ] && collector_pid "$p"; then return 0; fi
   [ -n "$(find "$d/auth.cnf" -mmin +2 2>/dev/null)" ] || return 0
   rm -f "$d/auth.cnf" 2>/dev/null || true
   return 0
