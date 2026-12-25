@@ -12,9 +12,10 @@ Targets MySQL 8.0 and later, including Percona Server for MySQL and DBaaS
 - `bash`
 - the `mysql` command-line client
 - `tar` and `gzip`
-- `python3` (optional): used only to capture deadlocks and foreign-key errors
-  from `SHOW ENGINE INNODB STATUS`. Without it the rest of the bundle is still
-  collected.
+- `python3` (optional): used to capture deadlocks and foreign-key errors from
+  `SHOW ENGINE INNODB STATUS`, to re-run only the failed queries when you retry
+  the schema audit, and to spot a server restart during a pair. Without it the
+  rest of the bundle is still collected.
 
 Nothing to install: copy the script to a host that can reach the database and
 run it.
@@ -34,8 +35,14 @@ run it.
     --ssl-mode=REQUIRED --mode=timeseries --interval=30s --duration=1h
 ```
 
-The password comes from `MYSQL_PWD`, the defaults file or login path, or a
-prompt.
+The connection wizard opens when none of `--host`, `--socket`,
+`--defaults-file` or `--login-path` is given (`--user` alone still opens it),
+and asks for the password. With `--mode`, give one of them: without one the
+collector exits instead of opening the wizard. With CLI flags there is no
+prompt: the password comes from `MYSQL_PWD`, `--defaults-file` or
+`--login-path` (an option file or login path is safer). `--attach` is the
+exception: it skips the wizard but always asks for the password, so it needs a
+terminal.
 
 Run `./mysql_collector.sh --help` for every option.
 
@@ -46,10 +53,10 @@ Run `./mysql_collector.sh --help` for every option.
 | Mode | What it does |
 |---|---|
 | `oneshot` | Takes one snapshot: global status, global variables, performance checks and InnoDB engine status. Rates are averaged over server uptime. |
-| `timeseries` | Takes the same snapshot, then samples `SHOW GLOBAL STATUS` at a fixed interval (default 1 min, 20 s to 10 min) in the background. |
+| `timeseries` | Takes the same snapshot, then samples `SHOW GLOBAL STATUS` at a fixed interval (default 1 min, 20 s to 10 min). With `--mode=timeseries` it runs in the foreground; menu `[1]` runs it in the background. |
 | Pair (menu `[2]`, `[b]`) | Takes snapshot 1 now and snapshot 2 after a wait (default 24 h, at least 1 h). Rates come from the difference between the two, which is more accurate than averaging over a long uptime. |
 
-The background sampler survives the terminal closing. Run the script again
+A sampler started from the menu keeps running after you quit the menu. Run the script again
 from the same output directory, or use `--attach=PID-OR-DIR`, to return to the
 menu, check progress or stop it.
 
@@ -94,6 +101,86 @@ takes snapshot 2 and writes the bundle, even if you have quit the menu.
 
 Pair-mode bundles contain `snap1/` and `snap2/` folders.
 
+## What each part collects
+
+Everything is read with `SELECT` and `SHOW`; table rows are never read. Every
+file in the bundle is plain JSON, so you can open it and see exactly what you
+share. Time-series samples are gzipped (`.ndjson.gz`): `gzip -dc` shows one
+JSON record per line.
+
+### Snapshot and time series (always)
+
+- `SHOW GLOBAL STATUS` counters (once, or once per sample) and all global
+  variables.
+- Server identity: version, version comment, host name, connection type and whether the server is Aurora.
+- InnoDB internals, in the snapshot and in every sample: history list length,
+  active transactions, buffer pool young / not-young rates and the deadlock
+  counter.
+- The latest deadlocks and foreign-key errors from `SHOW ENGINE INNODB STATUS`,
+  with lock, table and index names, plus SQL text, client host/user and row
+  data. `--redact` removes the last three.
+- At the end of a time-series run, the top queries (below).
+
+### Top queries (time series and schema audit, when `performance_schema` is on)
+
+The 30 statement digests with the highest total latency, from
+`performance_schema.events_statements_summary_by_digest`. Transaction control
+(`COMMIT`, `BEGIN` and similar) is left out. For each digest: the normalized
+statement text with literal values replaced by `?`, the default schema, calls,
+total and average latency, rows examined and sent, statements without a usable
+index, temp tables on disk, sort merge passes, full joins, and first and last
+seen.
+
+### Security audit (menu `[3]`, only when you pick it)
+
+Each account check returns a count and up to 50 `user@host` names
+(`remote_users_ssl` returns the count only);
+`priv_audit` lists every account it finds. Passwords and password hashes are
+never copied out: the comparisons run on the server. Built-in service
+accounts are left out; `--ignore-users=` changes the list.
+
+| Check | What it looks for |
+|---|---|
+| `users_with_password_equal_username` | Password equal to the user name |
+| `users_with_empty_password` | Empty password (socket-auth and anonymous accounts excluded) |
+| `users_with_native_password_plugin` | Accounts on `mysql_native_password` |
+| `users_with_empty_auth_plugin` | Accounts with no authentication plugin |
+| `users_with_super_privilege` | Accounts holding `SUPER`, directly or through a role |
+| `users_with_dynamic_admin_privs` | Accounts holding dynamic admin privileges (`SYSTEM_VARIABLES_ADMIN` and similar) |
+| `anonymous_users` | Accounts with an empty user name |
+| `admins_with_wildcard_host` | Accounts holding `SUPER` that can connect from any host (`%`) |
+| `remote_users_ssl` | Remote accounts that do not require TLS |
+| `priv_audit` | Non-admin accounts holding `FILE`, `PROCESS`, `SHUTDOWN`, `CREATE USER`, `GRANT OPTION`, `REPLICATION SLAVE` or `SUPER`, each with the role it comes from |
+| `validate_password`, `password_policy`, `failed_login_protection` | The `validate_password` component or plugin and its settings, password expiry and reuse settings, connection control and accounts with failed-login lockout |
+| `ssl_enforcement`, `tls_config` | `require_secure_transport`, `tls_version` and `admin_tls_version` |
+| `risky_globals`, `config_audit` | `local_infile`, `secure_file_priv`, `skip_grant_tables`, `general_log`, a `test` schema, `bind_address` and similar settings |
+
+### Schema audit (menu `[3]`, only when you pick it)
+
+Reads `information_schema`, `sys` and `performance_schema` views only and
+returns database, table, index and column names with sizes and counts.
+System schemas (`mysql`, `sys`, `information_schema`, `performance_schema`,
+`mysql_innodb_cluster_metadata`) are left out.
+
+| Check | What it returns |
+|---|---|
+| Storage, databases, top tables | Data and index size per engine and per database; the 20 largest tables with engine, estimated rows and sizes |
+| Tables without a primary or unique key | Count, plus database and table names (first 200). |
+| Auto-increment fill | Columns over 70% of their type's maximum: table, column, type, current value and fill % |
+| Fragmentation | Count, plus the 20 tables with the most free space (over 10 MB free and over half of data plus index) |
+| Indexes larger than data | Tables whose indexes are larger than their data and at least 1 GB, with sizes |
+| Tables over 500 GB | Count, plus how many of them are partitioned |
+| Tables with full scans | Count, plus per table: rows read by full scans and their latency (first 200), from `sys` |
+| Unused indexes | Count, plus every index with no reads since startup (database, table, index), from `sys`. Indexes whose names start with `fk_` are left out |
+| Redundant indexes | Count, plus every redundant index with the index that covers it and both column lists, from `sys` |
+| Tables with 40+ secondary indexes | Count, plus every such table with its secondary index count |
+| Tables with 800+ columns | Count, plus every such table with its column count |
+| Triggers | Count, plus table, trigger name, timing and event (first 200). Trigger bodies are never read |
+| Foreign keys | Count, plus table, constraint, columns, referenced table and columns, `ON UPDATE` / `ON DELETE` (first 200). |
+
+Unused indexes and full scans need `performance_schema`; when it is off, both
+are marked as not measured and not run.
+
 ## Privileges
 
 Create a dedicated user:
@@ -125,7 +212,7 @@ the admin user usually has all of these already.
 | `--interval=SPEC`, `--duration=SPEC` | Sampling interval and total run time |
 | `--output-dir=PATH` | Where the bundle is written (default: current directory) |
 | `--ignore-users=CSV` | Accounts left out of the security audit |
-| `--redact` | Hash host names in JSON, file and folder names, and strip SQL text, client host/user and row data from deadlock and foreign-key captures |
+| `--redact` | Hash the server host name, the connection host and the security audit's account hosts in JSON, file and folder names, and strip SQL text, client host/user and row data from deadlock and foreign-key captures |
 | `--attach=PID-OR-DIR` | Return to a running sampler or a saved session |
 
 Environment: `MYSQL_PWD`, `MYSQL_HOST`, `NO_COLOR`.
@@ -134,5 +221,12 @@ Environment: `MYSQL_PWD`, `MYSQL_HOST`, `NO_COLOR`.
 
 - Read-only: only `SELECT`, `SHOW` and status queries.
 - Audits never run on their own.
-- `--redact` removes host names and statement text before you share a bundle.
+- `--redact` hashes the server host name (`hostname`, `report_host` and
+  where it appears in other variable values), the connection host and the
+  security audit's account hosts, and removes SQL text, client host/user and
+  row data from deadlock and foreign-key captures. Other values that can name
+  a host, such as `bind_address`, are kept: inspect the bundle before you
+  share it.
+- `--redact` does not hide database, table, index or column names: the schema
+  audit lists them, and digest text in top queries can contain them.
 - Avoid `MYSQL_PWD` on shared hosts: it is visible in the process list.

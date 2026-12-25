@@ -26,6 +26,14 @@ else
   C_CYAN=""; C_GREEN=""; C_YELLOW=""; C_RED=""; C_MAGENTA=""
 fi
 RULE=$'━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━'
+_panel_row() {
+  local color="$1" format="$2"
+  shift 2
+  printf '%s┃%s' "$color" "$C_RESET"
+  printf "$format\n" "$@"
+}
+_panel_open() { printf '\n%s┏%s┓%s\n' "$1" "$RULE" "$C_RESET"; }
+_panel_close() { printf '%s┗%s┛%s\n' "$1" "$RULE" "$C_RESET"; }
 
 MODE=""
 INTERVAL_RAW=""
@@ -84,30 +92,32 @@ _mc_validate_interval_bounds() {
 }
 _mc_validate_interval_bounds
 
-parse_interval() {
-  local input="${1:-}"
-  if [ -z "$input" ]; then
-    echo "parse_interval: empty input" >&2
-    return 1
-  fi
-  local num suffix
-  if [[ "$input" =~ ^([0-9]+)([smh]?)$ ]]; then
-    num="${BASH_REMATCH[1]}"
-    num="${num#"${num%%[!0]*}"}"; num="${num:-0}"
-    suffix="${BASH_REMATCH[2]}"
+_time_seconds() {
+  local input="$1" kind="$2" num unit
+  [[ "$input" =~ ^([0-9]+)([smhd]?)$ ]] || return 1
+  num="${BASH_REMATCH[1]}"; unit="${BASH_REMATCH[2]}"
+  [ "$unit" != d ] || [ "$kind" = pair ] || return 1
+  num="${num#"${num%%[!0]*}"}"; num="${num:-0}"
+  if [ "${#num}" -gt 10 ]; then
+    [ "$kind" = duration ] || return 1
+    num=2592000
   else
+    case "$unit" in
+      m) num=$((num * 60)) ;;
+      h) num=$((num * 3600)) ;;
+      d) num=$((num * 86400)) ;;
+    esac
+  fi
+  printf '%s\n' "$num"
+}
+
+parse_interval() {
+  local input="${1:-}" num
+  num=$(_time_seconds "$input" interval) || {
     echo "parse_interval: invalid input: $input" >&2
     return 1
-  fi
-  if [ "${#num}" -gt 6 ]; then
-    echo "parse_interval: interval must be <= ${INTERVAL_MAX_SEC}s / 10m (got '$input')" >&2
-    return 1
-  fi
-  case "$suffix" in
-    "" | s) ;;
-    m)      num=$((num * 60)) ;;
-    h)      num=$((num * 3600)) ;;
-  esac
+  }
+  [ "$num" -gt 0 ] || { echo 'parse_interval: interval must be positive' >&2; return 1; }
   if [ "$num" -lt "$INTERVAL_MIN_SEC" ]; then
     echo "parse_interval: interval must be >= ${INTERVAL_MIN_SEC}s (got '$input')" >&2
     return 1
@@ -126,31 +136,13 @@ parse_interval() {
 }
 
 parse_duration() {
-  local input="${1:-}"
-  if [ -z "$input" ]; then
-    echo "0"
-    return 0
-  fi
-  local num suffix
-  if [[ "$input" =~ ^([0-9]+)([smh]?)$ ]]; then
-    num="${BASH_REMATCH[1]}"
-    num="${num#"${num%%[!0]*}"}"; num="${num:-0}"
-    suffix="${BASH_REMATCH[2]}"
-  else
-    echo "parse_duration: invalid input: $input" >&2
+  local num
+  [ -n "${1:-}" ] || { echo 0; return 0; }
+  num=$(_time_seconds "$1" duration) || {
+    echo "parse_duration: invalid input: $1" >&2
     return 1
-  fi
-  local max_sec=2592000
-  if [ "${#num}" -gt 10 ]; then
-    num="$max_sec"
-  else
-    case "$suffix" in
-      "" | s) ;;
-      m)      num=$((num * 60)) ;;
-      h)      num=$((num * 3600)) ;;
-    esac
-  fi
-  [ "$num" -gt "$max_sec" ] && num="$max_sec"
+  }
+  [ "$num" -le 2592000 ] || num=2592000
   echo "$num"
 }
 
@@ -238,8 +230,7 @@ acquire_pidfile() {
   local lock="$dir/.${MC_KIND}_collector_pidfile.lock" waited=0
   until mkdir "$lock" 2>/dev/null; do
     if [ -n "$(find "$lock" -maxdepth 0 -mmin +1 2>/dev/null)" ]; then
-      rmdir "$lock" 2>/dev/null || true
-      continue
+      rmdir "$lock" 2>/dev/null && continue
     fi
     waited=$((waited + 1))
     if [ "$waited" -ge 100 ]; then
@@ -380,26 +371,33 @@ _state_is_numeric_key() {
   esac
 }
 
-_state_varname() {
-  local k="$1"
-  k="$(printf 'STATE_%s' "$k" | tr 'a-z' 'A-Z')"
-  printf '%s' "$k"
-}
-
-_state_clear() {
+_state_map_init() {
   local lc=abcdefghijklmnopqrstuvwxyz uc=ABCDEFGHIJKLMNOPQRSTUVWXYZ k v c p i
   for k in "${STATE_KEYS[@]}"; do
-    v=""
-    for ((i = 0; i < ${#k}; i++)); do
+    v=STATE_
+    for ((i=0; i<${#k}; i++)); do
       c="${k:i:1}"; p="${lc%%"$c"*}"
       [ "$p" = "$lc" ] || c="${uc:${#p}:1}"
       v+="$c"
     done
-    eval "STATE_$v=''"
+    printf -v "_MC_KEY_$k" '%s' "$v"
   done
 }
+_state_clear() {
+  local k ref
+  for k in "${STATE_KEYS[@]}"; do
+    ref="_MC_KEY_$k"
+    printf -v "${!ref}" '%s' ''
+  done
+}
+_state_map_init
 _state_clear
 
+_state_varname() {
+  local ref="_MC_KEY_$1"
+  [[ "$1" =~ ^[a-z0-9_]+$ ]] || return 1
+  case " ${STATE_KEYS[*]} " in *" $1 "*) printf '%s' "${!ref}" ;; *) return 1 ;; esac
+}
 state_path() {
   echo "${1%/}/.collector_state.json"
 }
@@ -410,38 +408,40 @@ _state_json_value() {
     printf 'null'
     return
   fi
-  if _state_is_numeric_key "$key" && printf '%s' "$val" | grep -Eq '^-?[0-9]+$'; then
+  if _state_is_numeric_key "$key" && [[ "$val" =~ ^-?(0|[1-9][0-9]*)$ ]]; then
     printf '%s' "$val"
     return
   fi
-  local esc="$val"
-  esc="${esc//\\/\\\\}"
-  esc="${esc//\"/\\\"}"
-  esc="$(printf '%s' "$esc" | tr '\n' ' ' | tr '\t' ' ')"
-  printf '"%s"' "$esc"
+  val="${val//\\/\\\\}"
+  val="${val//\"/\\\"}"
+  printf '"%s"' "${val//[[:cntrl:]]/ }"
 }
 
-# shellcheck disable=SC1083
+_state_write_json() {
+  local k ref var sep=""
+  printf '{\n' || return 1
+  for k in "${STATE_KEYS[@]}"; do
+    ref="_MC_KEY_$k"; var="${!ref}"
+    printf '%s  "%s": ' "$sep" "$k" || return 1
+    _state_json_value "$k" "${!var}" || return 1
+    sep=$',\n'
+  done
+  printf '\n}\n'
+}
+
 _state_flush() {
+  local tmp
   [ -n "$STATE_FILE" ] || return 1
-  local tmp="${STATE_FILE}.tmp.$$.$RANDOM" k var val first=1
-  {
-    echo "{"
-    for k in "${STATE_KEYS[@]}"; do
-      var="$(_state_varname "$k")"
-      eval val=\"\${$var}\"
-      if [ "$first" = "1" ]; then first=0; else echo ","; fi
-      printf '  "%s": ' "$k"
-      _state_json_value "$k" "$val"
-    done
-    echo ""
-    echo "}"
-  } > "$tmp" && mv "$tmp" "$STATE_FILE"
+  tmp=$(mktemp "$STATE_FILE.tmp.XXXXXX") || return 1
+  if _state_write_json > "$tmp" && mv -f "$tmp" "$STATE_FILE"; then return 0; fi
+  rm -f "$tmp"
+  return 1
 }
 
 _state_load() {
   [ -n "$STATE_FILE" ] && [ -f "$STATE_FILE" ] || return 1
-  local line k raw
+  local line k raw ref
+  _state_clear
   while IFS= read -r line; do
     case "$line" in
       *'"'*'"'*:*)
@@ -459,12 +459,9 @@ _state_load() {
             raw="${raw//\\\\/\\}"
             ;;
         esac
+        [[ "$k" =~ ^[a-z0-9_]+$ ]] || continue
         case " ${STATE_KEYS[*]} " in
-          *" $k "*)
-            local var
-            var="$(_state_varname "$k")"
-            eval "$var=\$raw"
-            ;;
+          *" $k "*) ref="_MC_KEY_$k"; printf -v "${!ref}" '%s' "$raw" ;;
         esac
         ;;
     esac
@@ -486,32 +483,31 @@ state_init() {
     STATE_ONE_TIME_SIZE_BYTES="0"
     STATE_SECURITY_SIZE_BYTES="0"
     STATE_SCHEMA_AUDIT_SIZE_BYTES="0"
-    local locked=0 rc=0
-    _state_lock "$STATE_FILE" && locked=1
+    local rc=0
+    _state_lock "$STATE_FILE" || return 1
     if [ -f "$STATE_FILE" ]; then _state_load || rc=$?; else _state_flush || rc=$?; fi
-    [ "$locked" = 1 ] && _state_unlock "$STATE_FILE"
+    _state_unlock "$STATE_FILE"
     return "$rc"
   fi
 }
 
 state_set() {
   [ -n "$STATE_FILE" ] || return 0
-  local locked=0 rc=0
-  _state_lock "$STATE_FILE" && locked=1
-  _state_load 2>/dev/null || true
-  local pair k v var
-  for pair in "$@"; do
-    k="${pair%%=*}"
-    v="${pair#*=}"
-    case " ${STATE_KEYS[*]} " in
-      *" $k "*)
-        var="$(_state_varname "$k")"
-        eval "$var=\$v"
-        ;;
-    esac
-  done
-  _state_flush || rc=$?
-  [ "$locked" = 1 ] && _state_unlock "$STATE_FILE"
+  local rc=0 pair k ref
+  _state_lock "$STATE_FILE" || { echo "State lock unavailable: $STATE_FILE" >&2; return 1; }
+  if _state_load; then
+    for pair in "$@"; do
+      k="${pair%%=*}"
+      [[ "$k" =~ ^[a-z0-9_]+$ ]] || continue
+      case " ${STATE_KEYS[*]} " in
+        *" $k "*) ref="_MC_KEY_$k"; printf -v "${!ref}" '%s' "${pair#*=}" ;;
+      esac
+    done
+    _state_flush || rc=$?
+  else
+    rc=1
+  fi
+  _state_unlock "$STATE_FILE"
   return "$rc"
 }
 
@@ -521,8 +517,7 @@ _state_lock() {
   while :; do
     mkdir "$d" 2>/dev/null && return 0
     if [ $(( n++ % 20 )) -eq 0 ] && [ -n "$(find "$d" -maxdepth 0 -mmin +1 2>/dev/null)" ]; then
-      rmdir "$d" 2>/dev/null || true
-      continue
+      rmdir "$d" 2>/dev/null && continue
     fi
     [ "$SECONDS" -lt "$end" ] || return 1
     sleep 0.05
@@ -532,7 +527,7 @@ _state_unlock() { rmdir "$1.lock" 2>/dev/null || true; }
 
 state_get() {
   local var
-  var="$(_state_varname "$1")"
+  var="$(_state_varname "$1")" || return 0
   printf '%s' "${!var:-}"
 }
 
@@ -580,31 +575,46 @@ ssl_client_opts() {
   esac
 }
 
-build_mysql_args() {
-  if [ -n "${CONN_DEFAULTS_FILE:-}" ]; then
-    echo "--defaults-file=$CONN_DEFAULTS_FILE"
-    [ -n "${CONN_USER:-}" ] && echo "--user=$CONN_USER"
-    return 0
+CONN_OVERRIDES=" "
+_MYSQL_ARGS=()
+_build_mysql_arg_array() {
+  local opt field val configured=0 raw="${1:-0}"
+  _MYSQL_ARGS=()
+  client_is_mariadb || true
+  if [ -n "$CONN_DEFAULTS_FILE" ]; then
+    _MYSQL_ARGS+=("--defaults-file=$CONN_DEFAULTS_FILE"); configured=1
+  elif [ -n "$CONN_LOGIN_PATH" ]; then
+    _MYSQL_ARGS+=("--login-path=$CONN_LOGIN_PATH"); configured=1
   fi
-  if [ -n "${CONN_LOGIN_PATH:-}" ]; then
-    echo "--login-path=$CONN_LOGIN_PATH"
-    return 0
-  fi
-  if [ -n "${CONN_SOCKET:-}" ]; then
-    echo "--socket=$CONN_SOCKET"
-  else
-    [ -n "${CONN_HOST:-}" ] && echo "--host=$CONN_HOST"
-    [ -n "${CONN_PORT:-}" ] && echo "--port=$CONN_PORT"
-  fi
-  [ -n "${CONN_USER:-}" ]      && echo "--user=$CONN_USER"
-  if [ -n "${CONN_SSL_MODE:-}" ]; then
-    local _opt
-    while IFS= read -r _opt; do echo "--$_opt"; done < <(ssl_client_opts "$CONN_SSL_MODE")
-  fi
-  [ -n "${CONN_SSL_CA:-}" ]    && echo "--ssl-ca=$CONN_SSL_CA"
-  [ -n "${CONN_SSL_CERT:-}" ]  && echo "--ssl-cert=$CONN_SSL_CERT"
-  [ -n "${CONN_SSL_KEY:-}" ]   && echo "--ssl-key=$CONN_SSL_KEY"
+  for opt in host:HOST port:PORT socket:SOCKET user:USER ssl-mode:SSL_MODE ssl-ca:SSL_CA ssl-cert:SSL_CERT ssl-key:SSL_KEY; do
+    field="CONN_${opt#*:}"; opt="${opt%:*}"
+    val="${!field}"
+    [ -n "$val" ] || continue
+    if [ "$configured" = 1 ]; then
+      case "$CONN_OVERRIDES" in *" $opt "*) ;; *) continue ;; esac
+    fi
+    if [ "$opt" = ssl-mode ] && [ "$raw" != 1 ]; then
+      local _o
+      while IFS= read -r _o; do _MYSQL_ARGS+=("--$_o"); done < <(ssl_client_opts "$val")
+      continue
+    fi
+    _MYSQL_ARGS+=("--$opt=$val")
+  done
   return 0
+}
+
+build_mysql_args() {
+  _build_mysql_arg_array
+  [ "${#_MYSQL_ARGS[@]}" -eq 0 ] || printf '%s\n' "${_MYSQL_ARGS[@]}"
+}
+
+_child_overrides() {
+  local opt
+  _build_mysql_arg_array 1
+  for opt in ${_MYSQL_ARGS[@]+"${_MYSQL_ARGS[@]}"}; do
+    case "$opt" in --defaults-file=*) ;; *) child_args+=("$opt") ;; esac
+  done
+  [ "$REDACT" != 1 ] || child_args+=(--redact)
 }
 
 resolve_auth() {
@@ -646,8 +656,8 @@ ${B}WHAT IT DOES${N}
   │              │ ${D}([3] Audits) so they don't run unattended.${N}            ${C}│
   ├──────────────┼───────────────────────────────────────────────────────┤
   │ ${B}timeseries${N}   ${C}│ ${N}Same snapshot ${B}+${N} periodic ${G}SHOW GLOBAL STATUS${N} sampling. ${C}│
-  │              │ ${D}Runs in the background; quit anytime, sampler keeps${N}   ${C}│
-  │              │ ${D}going. Re-launch from the same dir to attach back.${N}    ${C}│
+  │              │ ${D}CLI runs in the foreground. Menu action [1] starts${N}    ${C}│
+  │              │ ${D}a background sampler that you can reattach to.${N}        ${C}│
   └──────────────┴───────────────────────────────────────────────────────┘${N}
 
   Interactive ${B}[2] One-time health check${N} additionally offers two sub-modes:
@@ -681,14 +691,13 @@ ${B}QUICK START${N} — pick the path that matches your setup:
   ${B}./mariadb_collector.sh \\
       --host=db.example.com --port=3306 --user=collector \\
       --ssl-mode=REQUIRED --mode=timeseries --interval=30s --duration=1h${N}
-  ${D}Password is read from MYSQL_PWD or prompted if neither is set.${N}
+  ${D}CLI flags alone do not prompt for a password. Prefer an option file or login path.${N}
 
 ${B}REQUIRED MARIADB PRIVILEGES${N}
 
   ${Y}┌─ What each part needs ───────────────────────────────────────────────${N}
   ${Y}│${N}  One-time / time-series   ${G}PROCESS${N} (InnoDB engine status)
   ${Y}│${N}  Schema audit [3]         ${G}SELECT${N} on ${G}*.*${N}, ${G}sys.*${N}, ${G}performance_schema.*${N}
-  ${Y}│${N}                           and ${G}EXECUTE${N} on ${G}sys.*${N}
   ${Y}│${N}  Security audit [3]       ${G}SELECT${N} on ${G}mysql.user${N}, ${G}mysql.roles_mapping${N}
   ${Y}│${N}  Server role in [4]       ${G}REPLICA MONITOR${N} (optional)
   ${Y}│${N}  The audits list any missing grant, as a runnable GRANT, before
@@ -701,7 +710,6 @@ ${B}REQUIRED MARIADB PRIVILEGES${N}
   ${G}-- Covers everything (SELECT ON *.* includes the mysql, sys and${N}
   ${G}-- performance_schema tables):${N}
   ${G}GRANT PROCESS, SELECT ON *.* TO 'collector'@'%';${N}
-  ${G}GRANT EXECUTE ON sys.* TO 'collector'@'%';${N}
 
   ${G}-- Optional, for primary / replica in [4] Server info:${N}
   ${G}GRANT REPLICA MONITOR ON *.* TO 'collector'@'%';${N}
@@ -716,7 +724,7 @@ ${B}COMMON OPTIONS${N}
                                 ${D}(default 127.0.0.1, or \$MYSQL_HOST if set)${N}
     --port=PORT                 Database port        ${D}(default 3306)${N}
     --socket=PATH               Unix socket path     ${D}(mutually exclusive with --host)${N}
-    --user=USER                 Username             ${D}(password via MYSQL_PWD or prompt)${N}
+    --user=USER                 Username             ${D}(password prompt in the wizard)${N}
     --defaults-file=PATH        my.cnf-style file passed through to the mysql client
                                 ${D}(a ~/.my.cnf or ./.my.cnf does not count as a login on its${N}
                                 ${D} own — pass it here, e.g. --defaults-file=~/.my.cnf)${N}
@@ -735,9 +743,9 @@ ${B}COMMON OPTIONS${N}
                                 ${D}(default: root, rdsadmin, rdsrepladmin, cloudsqladmin, mariadb.sys, etc.)${N}
                                 ${D}(by default root is still checked for weak/empty passwords,${N}
                                 ${D} auth plugin, wildcard host and remote-without-SSL)${N}
-    --redact                    Hash hostnames (JSON, file and directory names) and strip
-                                SQL text, client host/user and row data from deadlock /
-                                FK-error captures ${D}(lock, table and index names stay)${N}
+    --redact                    Mask server and account host names and remove common
+                                InnoDB SQL, client and row data. Inspect before sharing.
+                                User names, identifiers and other settings can remain.
 
   ${B}Re-attaching to a saved session${N}
     --attach=PID-OR-DIR         Skip the wizard, jump straight to the password
@@ -764,16 +772,31 @@ ${B}ENVIRONMENT${N}
 
 ${B}AT A GLANCE${N}
     ${G}●${N} Read-only — never modifies the server
-    ${G}●${N} Single bash script — no Python / no install
-    ${G}●${N} Survives parent shell exit; samples continue in the background
+    ${G}●${N} Single bash script. Python 3 enables event capture and selective retries.
+    ${G}●${N} Background runs started by the menu survive menu exit.
     ${G}●${N} Re-attach from the same output directory to view / stop the run
     ${G}●${N} Output is a single ${G}.tar.gz${N} — ship for review
 
 EOF
 }
 
+_validate_port() {
+  local value="$1"
+  value="${value#"${value%%[!0]*}"}"
+  if ! [[ "$value" =~ ^[0-9]{1,5}$ ]] || [ "$value" -gt 65535 ]; then
+    echo 'Port must be an integer from 1 to 65535.' >&2
+    return 1
+  fi
+  printf '%s' "$value"
+}
 parse_args() {
+  local flag
   while [ $# -gt 0 ]; do
+    flag="${1%%=*}"
+    case "$flag" in
+      --host|--port|--socket|--user|--ssl-mode|--ssl-ca|--ssl-cert|--ssl-key)
+        CONN_OVERRIDES+="${flag#--} " ;;
+    esac
     case "$1" in
       --mode=*)
         local m="${1#--mode=}"
@@ -812,20 +835,15 @@ parse_args() {
     shift
   done
 
-  if [ -n "${CONN_SOCKET:-}" ] && [ -n "${CONN_HOST:-}" ]; then
-    echo "parse_args: --socket and --host are mutually exclusive" >&2
+  if [ -n "$CONN_LOGIN_PATH" ] && [ -n "$CONN_DEFAULTS_FILE" ]; then
+    echo 'Choose either --login-path or --defaults-file.' >&2
     return 1
   fi
-  if [ -n "${CONN_PORT:-}" ]; then
-    case "$CONN_PORT" in
-      *[!0-9]*) echo "parse_args: --port must be a number from 1 to 65535 (got '$CONN_PORT')" >&2; return 1 ;;
-    esac
-    CONN_PORT="${CONN_PORT#"${CONN_PORT%%[!0]*}"}"
-    if [ -z "$CONN_PORT" ] || [ "${#CONN_PORT}" -gt 5 ] || [ "$CONN_PORT" -gt 65535 ]; then
-      echo "parse_args: --port must be a number from 1 to 65535" >&2
-      return 1
-    fi
+  if [ -n "$CONN_SOCKET" ] && { [ -n "$CONN_HOST" ] || [ -n "$CONN_PORT" ]; }; then
+    echo "parse_args: --socket and --host/--port are mutually exclusive" >&2
+    return 1
   fi
+  if [ -n "$CONN_PORT" ]; then CONN_PORT=$(_validate_port "$CONN_PORT") || return 1; fi
   # shellcheck disable=SC2088
   case "${CONN_DEFAULTS_FILE:-}" in "~/"*) CONN_DEFAULTS_FILE="$HOME/${CONN_DEFAULTS_FILE#"~/"}" ;; esac
   if [ -n "${CONN_DEFAULTS_FILE:-}" ] && { [ ! -f "$CONN_DEFAULTS_FILE" ] || [ ! -r "$CONN_DEFAULTS_FILE" ]; }; then
@@ -851,8 +869,8 @@ hydrate_conn_host_from_defaults() {
       }
     ' "$cnf"
   }
-  [ -z "${CONN_HOST:-}" ]     && CONN_HOST="$(_cnf_get host)"
-  [ -z "${CONN_PORT:-}" ]     && CONN_PORT="$(_cnf_get port)"
+  [ -z "$CONN_SOCKET" ] && [ -z "$CONN_HOST" ]     && CONN_HOST="$(_cnf_get host)"
+  [ -z "$CONN_SOCKET" ] && [ -z "$CONN_PORT" ]     && CONN_PORT="$(_cnf_get port)"
   [ -z "${CONN_SOCKET:-}" ] && [ -z "${CONN_HOST:-}" ] && CONN_SOCKET="$(_cnf_get socket)"
   [ -z "${CONN_USER:-}" ]     && CONN_USER="$(_cnf_get user)"
   [ -z "${CONN_SSL_MODE:-}" ] && CONN_SSL_MODE="$(_cnf_get ssl-mode)"
@@ -861,28 +879,33 @@ hydrate_conn_host_from_defaults() {
   return 0
 }
 
-_MYSQL_ARGS=()
-_build_mysql_arg_array() {
-  _MYSQL_ARGS=()
-  client_is_mariadb || true
-  local line
-  while IFS= read -r line; do
-    _MYSQL_ARGS+=("$line")
-  done < <(build_mysql_args)
-}
-
-mysql_query() {
-  mysql_session -e "$1"
-}
-
 mysql_session() {
-  if [ "${MC_NO_MORE_QUERIES:-0}" = "1" ]; then
-    return 2
+  local remaining connect=10
+  local -a cmd=(mysql)
+  [ "${MC_NO_MORE_QUERIES:-0}" = 0 ] || return 2
+  if [ -n "${sample_deadline:-}" ]; then
+    [ "${TS_STOP:-0}" = 0 ] || return 2
+    [ -z "${TS_OUTPUT_DIR:-}" ] || [ ! -f "$TS_OUTPUT_DIR/.mc_abort" ] || return 2
+    remaining=$((sample_deadline - SECONDS))
+    [ "$remaining" -gt 0 ] || return 124
+    connect=5
+    [ "$remaining" -ge "$connect" ] || connect="$remaining"
+    if command -v gtimeout >/dev/null 2>&1; then cmd=(gtimeout "$remaining" mysql)
+    elif command -v timeout >/dev/null 2>&1; then cmd=(timeout "$remaining" mysql)
+    fi
+  elif [ -n "${query_timeout:-}" ]; then
+    if command -v gtimeout >/dev/null 2>&1; then cmd=(gtimeout "$query_timeout" mysql)
+    elif command -v timeout >/dev/null 2>&1; then cmd=(timeout "$query_timeout" mysql)
+    fi
   fi
   _build_mysql_arg_array
-  _MYSQL_ARGS+=("--connect-timeout=10" "-A" "-s" "-N" "--raw" "$@")
-  mysql ${_MYSQL_ARGS[@]+"${_MYSQL_ARGS[@]}"}
+  _MYSQL_ARGS+=("--connect-timeout=$connect" -A -s -N "--init-command=SET NAMES utf8mb4")
+  if [ "${escaped_tsv:-0}" = 1 ]; then _MYSQL_ARGS+=(--batch --skip-raw)
+  else _MYSQL_ARGS+=(--raw); fi
+  "${cmd[@]}" "${_MYSQL_ARGS[@]}" "$@"
 }
+
+mysql_query() { mysql_session -e "$1"; }
 
 sql_escape() {
   local s="${1:-}"
@@ -893,14 +916,17 @@ sql_escape() {
 
 sql_value_from_query() {
   local sql="$1" desc="$2"
-  local result rc
-  result=$(mysql_query "$sql" 2>&1) && rc=0 || rc=$?
+  local result rc=0 err="" diag
+  diag=$(mktemp) || { printf "JSON_OBJECT('count', NULL, 'error', 'temporary file failed')"; return; }
+  result=$(mysql_query "$sql" 2>"$diag") || rc=$?
+  IFS= read -r err < "$diag" || true
+  rm -f "$diag"
   if [ "$rc" -ne 0 ] || [ -z "$result" ]; then
-    local err
-    err=$(printf '%s' "$result" | head -1)
-    err=$(sql_escape "$err")
-    desc=$(sql_escape "$desc")
-    printf "JSON_OBJECT('count', NULL, 'error', '%s: %s')" "$desc" "$err"
+    case "$err" in
+      *1969*|*max_statement_time*) err="Query execution was interrupted (max_statement_time exceeded)" ;;
+      *) [ "$REDACT" != 1 ] || err="query failed (client status $rc)" ;;
+    esac
+    printf "JSON_OBJECT('count', NULL, 'error', '%s: %s')" "$(sql_escape "$desc")" "$(sql_escape "$err")"
     return 0
   fi
   printf "JSON_EXTRACT('%s', '\$')" "$(sql_escape "$result")"
@@ -920,20 +946,20 @@ run_capability_probe() {
   fi
   parse_capability_row "$row" || return 1
 
-  if ! printf '%s\n%s' "${SERVER_VERSION:-}" "${VERSION_COMMENT:-}" | grep -qi 'mariadb'; then
+  if ! grep -qi 'mariadb' <<< "${SERVER_VERSION:-}"$'\n'"${VERSION_COMMENT:-}"; then
     {
-      printf '\n%s┏%s┓%s\n' "$C_RED" "$RULE" "$C_RESET"
-      printf '%s┃%s  %s✗ This is not a MariaDB server — wrong collector%s\n' "$C_RED" "$C_RESET" "$C_BOLD" "$C_RESET"
-      printf '%s┃%s\n' "$C_RED" "$C_RESET"
-      printf '%s┃%s  Detected: %s  %s(%s)%s\n' "$C_RED" "$C_RESET" "${SERVER_VERSION:-?}" "$C_DIM" "${VERSION_COMMENT:-?}" "$C_RESET"
-      printf '%s┃%s\n' "$C_RED" "$C_RESET"
-      printf '%s┃%s  This collector targets MariaDB only. The server looks like\n' "$C_RED" "$C_RESET"
-      printf '%s┃%s  MySQL or Percona Server, which use different system tables\n' "$C_RED" "$C_RESET"
-      printf '%s┃%s  and status counters.\n' "$C_RED" "$C_RESET"
-      printf '%s┃%s\n' "$C_RED" "$C_RESET"
-      printf '%s┃%s  → Use the MySQL collector instead:\n' "$C_RED" "$C_RESET"
-      printf '%s┃%s      ./mysql_collector.sh  (same connection flags)\n' "$C_RED" "$C_RESET"
-      printf '%s┗%s┛%s\n' "$C_RED" "$RULE" "$C_RESET"
+      _panel_open "$C_RED"
+      _panel_row "$C_RED" '  %s✗ This is not a MariaDB server — wrong collector%s' "$C_BOLD" "$C_RESET"
+      _panel_row "$C_RED" ''
+      _panel_row "$C_RED" '  Detected: %s  %s(%s)%s' "${SERVER_VERSION:-?}" "$C_DIM" "${VERSION_COMMENT:-?}" "$C_RESET"
+      _panel_row "$C_RED" ''
+      _panel_row "$C_RED" '  This collector targets MariaDB only. The server looks like'
+      _panel_row "$C_RED" '  MySQL or Percona Server, which use different system tables'
+      _panel_row "$C_RED" '  and status counters.'
+      _panel_row "$C_RED" ''
+      _panel_row "$C_RED" '  → Use the MySQL collector instead:'
+      _panel_row "$C_RED" '      ./mysql_collector.sh  (same connection flags)'
+      _panel_close "$C_RED"
     } >&2
     return 1
   fi
@@ -1235,6 +1261,11 @@ write_manifest_json() {
     dur=$(parse_duration "${DURATION_RAW:-}" 2>/dev/null || echo 0)
     interval_field="${iv:-0}"
     duration_field="${dur:-0}"
+    if [ "${MC_RECOVERY:-0}" = 1 ]; then
+      [ -n "$INTERVAL_RAW" ] || interval_field=null
+      [ -n "$DURATION_RAW" ] || duration_field=null
+      [ -n "$HOSTNAME_S" ] || fingerprint=unknown
+    fi
   fi
   cat > "$file" <<JSON
 {
@@ -1267,7 +1298,7 @@ write_top_queries_json() {
     return 2
   fi
 
-  local sql="SELECT IFNULL((
+  local sql="SET STATEMENT max_statement_time=60 FOR SELECT IFNULL((
 SELECT JSON_ARRAYAGG(JSON_OBJECT(
     'schema',             schema_name,
     'digest',             digest,
@@ -1297,7 +1328,7 @@ SELECT JSON_ARRAYAGG(JSON_OBJECT(
 ), JSON_ARRAY()) AS top_queries;"
 
   local payload rc
-  payload=$(mysql_query "$sql" 2>/dev/null); rc=$?
+  payload=$(query_timeout=90 mysql_query "$sql" 2>/dev/null); rc=$?
   if [ "$rc" -ne 0 ] || [ -z "$payload" ]; then
     printf '{"collected_at":"%s","perf_schema_enabled":true,"top_queries":null,"note":"digest query failed"}\n' \
       "$ts" > "$file"
@@ -1307,36 +1338,46 @@ SELECT JSON_ARRAYAGG(JSON_OBJECT(
     "$ts" "$payload" > "$file"
 }
 
-TS_STATUS_DENY_RE='^(Binlog_snapshot_file|Binlog_snapshot_gtid_executed|Caching_sha2_password_rsa_public_key|Rsa_public_key|Innodb_buffer_pool_dump_status|Innodb_buffer_pool_load_status|Innodb_buffer_pool_resize_status|Innodb_redo_log_enabled|Innodb_redo_log_read_only|Innodb_redo_log_resize_status|Max_used_connections_time|Mysqlx_address|Mysqlx_socket|Mysqlx_compression_algorithm|Mysqlx_compression_level|Resource_group_supported|Telemetry_traces_supported)$'
+TS_STATUS_DENY='Binlog_snapshot_file|Binlog_snapshot_gtid_executed|Caching_sha2_password_rsa_public_key|Rsa_public_key|Innodb_buffer_pool_dump_status|Innodb_buffer_pool_load_status|Innodb_buffer_pool_resize_status|Innodb_redo_log_enabled|Innodb_redo_log_read_only|Innodb_redo_log_resize_status|Max_used_connections_time|Mysqlx_address|Mysqlx_socket|Mysqlx_compression_algorithm|Mysqlx_compression_level|Resource_group_supported|Telemetry_traces_supported'
+TS_STATUS_DENY_RE="^($TS_STATUS_DENY)$"
 
 show_status_to_json() {
-  local apply_filter="${1:-0}"
-  awk -F'\t' -v filter="$apply_filter" -v deny="$TS_STATUS_DENY_RE" '
-    BEGIN { printf "{"; first = 1 }
-    {
-      n = $1; v = $2
-      if (filter == "1") {
-        if (n ~ deny) next
-        if (tolower(n) ~ /(^|_)(ssl|tls)(_|$)/) next
+  awk -F'\t' -v filter="${1:-0}" -v deny="$TS_STATUS_DENY_RE" -v batch="${2:-0}" '
+    function quote(s,   i,c,p,r) {
+      if (s !~ /["\\\001-\037]/) return s
+      r=""
+      for (i=1;i<=length(s);i++) {
+        c=substr(s,i,1)
+        if (c=="\\" && batch && i<length(s)) {
+          p=substr(s,++i,1)
+          if (p=="0") r=r "\\u0000"
+          else if (p=="n" || p=="t" || p=="\\") r=r "\\" p
+          else r=r "\\\\" p
+        } else if (c=="\"" || c=="\\") r=r "\\" c
+        else if (c=="\r") r=r "\\r"
+        else if (c ~ /[\001-\037]/) r=r " "
+        else r=r c
       }
-      gsub(/\\/, "\\\\", v)
-      gsub(/"/,  "\\\"", v)
-      gsub(/\n/, " ", v)
-      gsub(/\t/, " ", v)
-      gsub(/[\001-\037\177]/, " ", v)
-      if (!first) printf ","
-      printf "\"%s\":\"%s\"", n, v
-      first = 0
+      return r
     }
-    END { print "}" }
-  '
+    BEGIN { printf "{" }
+    NF!=2 || $1=="" { bad=1; exit 1 }
+    filter && ($1 ~ deny || tolower($1) ~ /(^|_)(ssl|tls)(_|$)/) {next}
+    {printf "%s\"%s\":\"%s\"", sep,quote($1),quote($2); sep=","}
+    END {if (!bad) print "}"}'
+}
+
+_status_json() {
+  local filter="$1" raw
+  raw=$(escaped_tsv=1 mysql_query "SHOW GLOBAL STATUS") || return $?
+  show_status_to_json "$filter" 1 <<< "$raw"
 }
 
 write_global_status_json() {
-  local file="$1"
-  local raw
-  raw=$(mysql_query "SHOW GLOBAL STATUS") || return 1
-  printf '%s\n' "$raw" | show_status_to_json 0 > "$file"
+  local json
+  json=$(_status_json 0) || return 1
+  [[ "$json" == *'"Uptime"'* ]] || return 1
+  printf '%s\n' "$json" > "$1"
 }
 
 write_global_variables_json() {
@@ -1345,43 +1386,34 @@ write_global_variables_json() {
   if [ "$REDACT" = "1" ]; then
     var_value_sql="IF(LOWER(VARIABLE_NAME) IN ('hostname','report_host') AND VARIABLE_VALUE <> '', CONCAT('host-', LEFT(SHA2(VARIABLE_VALUE, 256), 12)), REPLACE(VARIABLE_VALUE, @@hostname, CONCAT('host-', LEFT(SHA2(@@hostname, 256), 12))))"
   fi
+  local raw where="WHERE VARIABLE_NAME NOT IN (
+    'optimizer_switch', 'optimizer_trace_features', 'session_track_system_variables',
+    'slow_query_log_use_global_control', 'relay_log_index', 'relay_log_basename',
+    'audit_log_include_accounts', 'build_id', 'log_error_services',
+    'mysqlx_compression_algorithms', 'mysqlx_socket', 'socket', 'pid_file', 'character_sets_dir')
+    AND VARIABLE_NAME NOT REGEXP '(^|_)(ssl|tls)(_|$)'"
   case "$PERF_SCHEMA_ON" in
-    1 | ON)
-      local sql="
-SELECT JSON_OBJECTAGG(LOWER(VARIABLE_NAME), $var_value_sql)
-FROM information_schema.GLOBAL_VARIABLES
-WHERE VARIABLE_NAME NOT IN (
-  'optimizer_switch', 'optimizer_trace_features',
-  'session_track_system_variables', 'slow_query_log_use_global_control',
-  'relay_log_index', 'relay_log_basename',
-  'audit_log_include_accounts',
-  'build_id', 'log_error_services',
-  'mysqlx_compression_algorithms', 'mysqlx_socket',
-  'socket', 'pid_file', 'character_sets_dir'
-)
-AND VARIABLE_NAME NOT REGEXP '(^|_)(ssl|tls)(_|\$)';"
-      mysql_query "$sql" > "$file"
-      ;;
+    1|ON)
+      raw=$(mysql_query "SELECT JSON_OBJECTAGG(LOWER(VARIABLE_NAME), $var_value_sql)
+        FROM information_schema.GLOBAL_VARIABLES $where") || return 1
+      [[ "$raw" == \{*\} ]] || return 1
+      printf '%s\n' "$raw" > "$file" ;;
     *)
-      local raw
-      raw=$(mysql_query "
-SHOW GLOBAL VARIABLES
-WHERE Variable_name NOT IN (
-  'optimizer_switch', 'optimizer_trace_features',
-  'session_track_system_variables', 'slow_query_log_use_global_control',
-  'relay_log_index', 'relay_log_basename',
-  'audit_log_include_accounts',
-  'build_id', 'log_error_services',
-  'mysqlx_compression_algorithms', 'mysqlx_socket',
-  'socket', 'pid_file', 'character_sets_dir'
-)
-AND Variable_name NOT REGEXP '(^|_)(ssl|tls)(_|\$)';") || return 1
-      if [ "$REDACT" = "1" ]; then
-        raw=$(printf '%s\n' "$raw" | redact_variable_hosts)
-      fi
-      printf '%s\n' "$raw" | show_status_to_json 0 > "$file"
-      ;;
+      raw=$(escaped_tsv=1 mysql_query "SHOW GLOBAL VARIABLES $where") || return 1
+      [ -n "$raw" ] || return 1
+      if [ "$REDACT" = 1 ]; then raw=$(redact_variable_hosts <<< "$raw") || return 1; fi
+      show_status_to_json 0 1 <<< "$raw" > "$file" ;;
   esac
+}
+
+_host_expressions() {
+  host_sql="@@hostname"; conn_host_sql="NULL"
+  if [ "$REDACT" = 1 ]; then
+    host_sql="'$(redact_host "${HOSTNAME_S:-}")'"
+    [ -z "$CONN_HOST" ] || conn_host_sql="'$(redact_host "$CONN_HOST")'"
+  elif [ -n "$CONN_HOST" ]; then
+    conn_host_sql="'$(sql_escape "$CONN_HOST")'"
+  fi
 }
 
 write_checks_json() {
@@ -1395,17 +1427,12 @@ write_checks_json() {
   local latest_deadlock_sql="NULL"
   [ -n "$latest_deadlock_raw" ] && latest_deadlock_sql="$(printf "'%s'" "$(sql_escape "$latest_deadlock_raw")")"
 
-  local conn_host_sql="NULL"
-  [ -n "${CONN_HOST:-}" ] && conn_host_sql="$(printf "'%s'" "$(sql_escape "$CONN_HOST")")"
-  local host_sql="@@hostname"
-  if [ "$REDACT" = "1" ]; then
-    host_sql="'$(redact_host "${HOSTNAME_S:-}")'"
-    [ -n "${CONN_HOST:-}" ] && conn_host_sql="'$(redact_host "$CONN_HOST")'"
-  fi
+  local conn_host_sql host_sql
+  _host_expressions
 
   mysql_session <<SQL > "$file"
 SELECT JSON_OBJECT(
-  'collection_timestamp', DATE_FORMAT(SYSDATE(6), '%Y-%m-%dT%H:%i:%s.%fZ'),
+  'collection_timestamp', DATE_FORMAT(UTC_TIMESTAMP(6), '%Y-%m-%dT%H:%i:%s.%fZ'),
   'host',               $host_sql,
   'connection_host',    $conn_host_sql,
   'mysql_version',      @@version,
@@ -1429,16 +1456,14 @@ _sql_json_literal() {
   python3 - "$1" "$2" 2>/dev/null <<'PY'
 import json, sys
 try:
-    d = json.load(open(sys.argv[1]))
-    v = (d.get("checks") or {}).get(sys.argv[2])
+    with open(sys.argv[1]) as f:
+        v = json.load(f)["checks"][sys.argv[2]]
     if v is None:
-        print("NULL")
-    else:
-        s = json.dumps(v, ensure_ascii=False)
-        s = s.replace("\\", "\\\\").replace("'", "''")
-        print("JSON_EXTRACT('" + s + "', '$')")
-except Exception:
-    print("NULL")
+        raise ValueError("missing check")
+    s = json.dumps(v, ensure_ascii=False).replace("\\", "\\\\").replace("'", "''")
+    print("JSON_EXTRACT('" + s + "', '$')")
+except (OSError, KeyError, TypeError, ValueError):
+    sys.exit(1)
 PY
 }
 
@@ -1452,16 +1477,15 @@ write_schema_json() {
   local ts
   ts="$(now_iso)"
 
-  local sys_filter="TABLE_SCHEMA NOT IN ('information_schema','mysql','performance_schema','sys','mysql_innodb_cluster_metadata')"
-  local sys_obj_filter="object_schema NOT IN ('performance_schema','mysql','information_schema','sys','mysql_innodb_cluster_metadata')"
-  local sys_redundant_filter="table_schema NOT IN ('performance_schema','mysql','information_schema','sys','mysql_innodb_cluster_metadata')"
-  local TO="SET STATEMENT max_statement_time=${timeout_sec} FOR"
+  local user_schemas="NOT IN ('information_schema','mysql','performance_schema','sys','mysql_innodb_cluster_metadata')"
+  local sys_filter="TABLE_SCHEMA $user_schemas" sys_obj_filter="object_schema $user_schemas"
+  local TO_LIST="SET STATEMENT max_statement_time=${timeout_sec}, group_concat_max_len=4294967295 FOR"
 
   local q_tables_combined="
-$TO
+$TO_LIST
 WITH t AS (
   SELECT TABLE_SCHEMA, TABLE_NAME, ENGINE, TABLE_ROWS,
-         DATA_LENGTH, INDEX_LENGTH, DATA_FREE
+         DATA_LENGTH, INDEX_LENGTH, DATA_FREE, CREATE_OPTIONS
   FROM information_schema.tables
   WHERE TABLE_TYPE = 'BASE TABLE' AND $sys_filter
 )
@@ -1539,6 +1563,8 @@ SELECT JSON_OBJECT(
   ),
   'large_tables', JSON_OBJECT(
     'count', (SELECT COUNT(*) FROM t WHERE DATA_LENGTH + INDEX_LENGTH > 536870912000),
+    'partitioned', (SELECT COUNT(*) FROM t WHERE DATA_LENGTH + INDEX_LENGTH > 536870912000
+                      AND CREATE_OPTIONS LIKE '%partitioned%'),
     'line_gb', 500
   ),
   'indexes_larger_than_data', (
@@ -1558,18 +1584,26 @@ SELECT JSON_OBJECT(
   )
 );"
 
-  local q_no_pk="
-$TO
-SELECT JSON_OBJECT('count', COUNT(*)) FROM (
-  SELECT a.TABLE_SCHEMA, a.TABLE_NAME FROM information_schema.tables a
-  WHERE a.$sys_filter AND a.TABLE_TYPE = 'BASE TABLE'
+  local no_pk_list="
+  SELECT a.TABLE_SCHEMA AS database_name, a.TABLE_NAME AS table_name
+  FROM information_schema.TABLES a
+  WHERE a.$sys_filter
+    AND a.TABLE_TYPE = 'BASE TABLE'
     AND NOT EXISTS (SELECT 1 FROM information_schema.STATISTICS s
                      WHERE s.TABLE_SCHEMA = a.TABLE_SCHEMA AND s.TABLE_NAME = a.TABLE_NAME
-                       AND s.NON_UNIQUE = 0)
-) t;"
+                       AND s.NON_UNIQUE = 0)"
+  local q_no_pk="
+$TO_LIST
+SELECT JSON_OBJECT(
+  'count', (SELECT COUNT(*) FROM ($no_pk_list) c),
+  'rows', (SELECT IFNULL(JSON_ARRAYAGG(JSON_OBJECT(
+             'table_schema', l.database_name, 'table_name', l.table_name)), JSON_ARRAY())
+           FROM ($no_pk_list
+                 ORDER BY a.TABLE_SCHEMA, a.TABLE_NAME
+                 LIMIT 200) l));"
 
   local q_auto_inc="
-$TO
+$TO_LIST
 SELECT IFNULL((SELECT JSON_ARRAYAGG(JSON_OBJECT(
   'table_schema',      table_schema,
   'table_name',        table_name,
@@ -1580,33 +1614,53 @@ SELECT IFNULL((SELECT JSON_ARRAYAGG(JSON_OBJECT(
 FROM (
   SELECT table_schema, table_name, column_name, data_type, auto_increment, auto_increment_ratio
   FROM sys.schema_auto_increment_columns
-  WHERE table_schema NOT IN ('information_schema','mysql','performance_schema','sys','mysql_innodb_cluster_metadata')
+  WHERE $sys_filter
     AND auto_increment_ratio > 0.70
   ORDER BY auto_increment_ratio DESC
   LIMIT 1000) t), JSON_ARRAY());"
 
+  local full_scans_list="
+  SELECT object_schema AS database_name, object_name AS table_name,
+         rows_full_scanned, latency
+  FROM sys.x\$schema_tables_with_full_table_scans
+  WHERE $sys_obj_filter"
   local q_full_scans="
-$TO
-SELECT JSON_OBJECT('count', COUNT(*))
-FROM sys.schema_tables_with_full_table_scans
-WHERE $sys_obj_filter;"
+$TO_LIST
+SELECT JSON_OBJECT(
+  'count', (SELECT COUNT(*) FROM ($full_scans_list) c),
+  'rows', (SELECT IFNULL(JSON_ARRAYAGG(JSON_OBJECT(
+             'table_schema', l.database_name, 'table_name', l.table_name,
+             'rows_full_scanned', l.rows_full_scanned, 'latency', l.latency)), JSON_ARRAY())
+           FROM ($full_scans_list
+                 ORDER BY rows_full_scanned DESC
+                 LIMIT 200) l));"
 
   local q_unused="
-$TO
-SELECT JSON_OBJECT('count', COUNT(*))
+$TO_LIST
+SELECT JSON_OBJECT(
+  'count', COUNT(*),
+  'rows', IFNULL(JSON_ARRAYAGG(JSON_OBJECT(
+            'table_schema', object_schema, 'table_name', object_name,
+            'index_name', index_name)), JSON_ARRAY()))
 FROM sys.schema_unused_indexes
-WHERE index_name NOT LIKE 'fk_%' AND $sys_obj_filter;"
+WHERE LEFT(index_name, 3) <> 'fk_' AND $sys_obj_filter;"
 
   local q_duplicate="
-$TO
-SELECT JSON_OBJECT('count', COUNT(*))
+$TO_LIST
+SELECT JSON_OBJECT(
+  'count', COUNT(*),
+  'rows', IFNULL(JSON_ARRAYAGG(JSON_OBJECT(
+            'table_schema', table_schema, 'table_name', table_name,
+            'redundant_index_name', redundant_index_name,
+            'redundant_index_columns', redundant_index_columns,
+            'dominant_index_name', dominant_index_name,
+            'dominant_index_columns', dominant_index_columns)), JSON_ARRAY()))
 FROM sys.schema_redundant_indexes
-WHERE $sys_redundant_filter;"
+WHERE $sys_filter;"
 
-  local q_near_idx_limit="
-$TO
-SELECT JSON_OBJECT('count', COUNT(*)) FROM (
-  SELECT s.TABLE_SCHEMA, s.TABLE_NAME
+  local near_idx_list="
+  SELECT s.TABLE_SCHEMA AS database_name, s.TABLE_NAME AS table_name,
+         COUNT(DISTINCT s.INDEX_NAME) AS secondary_indexes
   FROM information_schema.statistics s
   JOIN information_schema.tables t USING (TABLE_SCHEMA, TABLE_NAME)
   WHERE t.ENGINE = 'InnoDB'
@@ -1614,22 +1668,34 @@ SELECT JSON_OBJECT('count', COUNT(*)) FROM (
     AND s.$sys_filter
     AND s.INDEX_NAME != 'PRIMARY'
   GROUP BY s.TABLE_SCHEMA, s.TABLE_NAME
-  HAVING COUNT(DISTINCT s.INDEX_NAME) >= 40
-) x;"
+  HAVING COUNT(DISTINCT s.INDEX_NAME) >= 40"
+  local q_near_idx_limit="
+$TO_LIST
+SELECT JSON_OBJECT(
+  'count', COUNT(*),
+  'rows', IFNULL(JSON_ARRAYAGG(JSON_OBJECT(
+            'table_schema', x.database_name, 'table_name', x.table_name,
+            'secondary_indexes', x.secondary_indexes)), JSON_ARRAY()))
+FROM ($near_idx_list) x;"
 
-  local q_near_col_limit="
-$TO
-SELECT JSON_OBJECT('count', COUNT(*)) FROM (
-  SELECT TABLE_SCHEMA, TABLE_NAME
+  local near_col_list="
+  SELECT TABLE_SCHEMA AS database_name, TABLE_NAME AS table_name,
+         COUNT(*) AS columns_count
   FROM information_schema.columns
   WHERE $sys_filter
   GROUP BY TABLE_SCHEMA, TABLE_NAME
-  HAVING COUNT(*) >= 800
-) x;"
+  HAVING COUNT(*) >= 800"
+  local q_near_col_limit="
+$TO_LIST
+SELECT JSON_OBJECT(
+  'count', COUNT(*),
+  'rows', IFNULL(JSON_ARRAYAGG(JSON_OBJECT(
+            'table_schema', x.database_name, 'table_name', x.table_name,
+            'columns', x.columns_count)), JSON_ARRAY()))
+FROM ($near_col_list) x;"
 
-  local user_schemas="NOT IN ('information_schema','mysql','performance_schema','sys','mysql_innodb_cluster_metadata')"
   local q_triggers="
-$TO
+$TO_LIST
 SELECT JSON_OBJECT(
   'count', (SELECT COUNT(*) FROM information_schema.TRIGGERS
             WHERE TRIGGER_SCHEMA $user_schemas),
@@ -1645,7 +1711,7 @@ SELECT JSON_OBJECT(
                  LIMIT 200) t));"
 
   local q_foreign_keys="
-$TO
+$TO_LIST
 SELECT JSON_OBJECT(
   'count', (SELECT COUNT(*) FROM (SELECT 1 FROM information_schema.KEY_COLUMN_USAGE
                                    WHERE TABLE_SCHEMA $user_schemas AND REFERENCED_TABLE_NAME IS NOT NULL
@@ -1704,6 +1770,8 @@ SELECT JSON_OBJECT(
         "$C_DIM" "$C_RESET" >&2
     fi
   }
+  local prior_int
+  prior_int=$(trap -p INT)
   trap _schema_audit_on_int INT
 
   local progress_total="$n"
@@ -1725,22 +1793,26 @@ SELECT JSON_OBJECT(
        [ -f "${SCHEMA_AUDIT_PRIOR_FILE}" ]; then
       case ",${SCHEMA_AUDIT_REUSE_LIST}," in
         *",${name},"*)
+        local can_reuse=1
+        if [ "$name" = tables_combined ]; then
+          local pair expr key
+          for pair in engine_expr:data_size_per_engine schemas_expr:schemas_by_size \
+                      top_tables_expr:top_tables_by_size frag_expr:table_fragmentation \
+                      idx_gt_data_expr:indexes_larger_than_data large_tables_expr:large_tables; do
+            key="${pair#*:}"
+            expr=$(_sql_json_literal "$SCHEMA_AUDIT_PRIOR_FILE" "$key") || { can_reuse=0; break; }
+            printf -v "${pair%%:*}" '%s' "$expr"
+          done
+          [ "$can_reuse" != 1 ] || r_tables_combined="__REUSED__"
+        else
+          val=$(_sql_json_literal "$SCHEMA_AUDIT_PRIOR_FILE" "$name") || can_reuse=0
+          [ "$can_reuse" != 1 ] || printf -v "r_$name" '%s' "$val"
+        fi
+        if [ "$can_reuse" = 1 ]; then
           SCHEMA_AUDIT_QUERY_STATUS+=("reused")
-          printf '  %s[%d/%d]%s %s%-58s%s %s↻ reused from prior%s\n' \
-            "$C_DIM" "$idx" "$progress_total" "$C_RESET" "$C_DIM" "$label" "$C_RESET" \
-            "$C_DIM" "$C_RESET" >&2
-          if [ "$name" = "tables_combined" ]; then
-            engine_expr="$(_sql_json_literal "$SCHEMA_AUDIT_PRIOR_FILE" "data_size_per_engine")"
-            schemas_expr="$(_sql_json_literal "$SCHEMA_AUDIT_PRIOR_FILE" "schemas_by_size")"
-            top_tables_expr="$(_sql_json_literal "$SCHEMA_AUDIT_PRIOR_FILE" "top_tables_by_size")"
-            frag_expr="$(_sql_json_literal "$SCHEMA_AUDIT_PRIOR_FILE" "table_fragmentation")"
-            idx_gt_data_expr="$(_sql_json_literal "$SCHEMA_AUDIT_PRIOR_FILE" "indexes_larger_than_data")"
-            large_tables_expr="$(_sql_json_literal "$SCHEMA_AUDIT_PRIOR_FILE" "large_tables")"
-            r_tables_combined="__REUSED__"
-          else
-            printf -v "r_$name" '%s' "$(_sql_json_literal "$SCHEMA_AUDIT_PRIOR_FILE" "$name")"
-          fi
+          printf '  [%d/%d] %-58s reused from prior\n' "$idx" "$progress_total" "$label" >&2
           continue
+        fi
           ;;
       esac
     fi
@@ -1780,8 +1852,8 @@ SELECT JSON_OBJECT(
     end_ts=$SECONDS
     elapsed=$((end_ts - start_ts))
 
-    if printf '%s' "$val" | grep -q "JSON_OBJECT('count', NULL, 'error'"; then
-      if printf '%s' "$val" | grep -qi "max_statement_time\|interrupted (max_statement_time"; then
+    if grep -q "JSON_OBJECT('count', NULL, 'error'" <<< "$val"; then
+      if grep -qi "max_statement_time\|interrupted (max_statement_time" <<< "$val"; then
         SCHEMA_AUDIT_QUERY_STATUS+=("timeout")
         printf '\r  %s[%d/%d]%s %s%-58s%s %s✗ TIMEOUT%s (%ds)\n' \
           "$C_DIM" "$idx" "$progress_total" "$C_RESET" "$C_BOLD" "$label" "$C_RESET" \
@@ -1801,7 +1873,7 @@ SELECT JSON_OBJECT(
 
     printf -v "r_$name" '%s' "$val"
   done
-  trap - INT
+  eval "${prior_int:-trap - INT}"
 
   SCHEMA_AUDIT_OK_COUNT=0
   SCHEMA_AUDIT_TIMEOUT_COUNT=0
@@ -1813,23 +1885,22 @@ SELECT JSON_OBJECT(
   for i in "${!SCHEMA_AUDIT_QUERY_STATUS[@]}"; do
     case "${SCHEMA_AUDIT_QUERY_STATUS[$i]}" in
       ok|reused) SCHEMA_AUDIT_OK_COUNT=$((SCHEMA_AUDIT_OK_COUNT + 1)) ;;
-      timeout) SCHEMA_AUDIT_TIMEOUT_COUNT=$((SCHEMA_AUDIT_TIMEOUT_COUNT + 1))
-               [ -n "$SCHEMA_AUDIT_FAILED_LIST" ] && SCHEMA_AUDIT_FAILED_LIST+=","
-               SCHEMA_AUDIT_FAILED_LIST+="${SCHEMA_AUDIT_QUERY_NAMES[$i]}" ;;
-      error)   SCHEMA_AUDIT_ERROR_COUNT=$((SCHEMA_AUDIT_ERROR_COUNT + 1))
-               [ -n "$SCHEMA_AUDIT_FAILED_LIST" ] && SCHEMA_AUDIT_FAILED_LIST+=","
-               SCHEMA_AUDIT_FAILED_LIST+="${SCHEMA_AUDIT_QUERY_NAMES[$i]}" ;;
-      psoff)   SCHEMA_AUDIT_PSOFF_COUNT=$((SCHEMA_AUDIT_PSOFF_COUNT + 1)) ;;
-      skipped) SCHEMA_AUDIT_SKIPPED_COUNT=$((SCHEMA_AUDIT_SKIPPED_COUNT + 1))
-               [ -n "$SCHEMA_AUDIT_FAILED_LIST" ] && SCHEMA_AUDIT_FAILED_LIST+=","
-               SCHEMA_AUDIT_FAILED_LIST+="${SCHEMA_AUDIT_QUERY_NAMES[$i]}" ;;
+      psoff) SCHEMA_AUDIT_PSOFF_COUNT=$((SCHEMA_AUDIT_PSOFF_COUNT + 1)) ;;
+      timeout|error|skipped)
+        case "${SCHEMA_AUDIT_QUERY_STATUS[$i]}" in
+          timeout) SCHEMA_AUDIT_TIMEOUT_COUNT=$((SCHEMA_AUDIT_TIMEOUT_COUNT + 1)) ;;
+          error) SCHEMA_AUDIT_ERROR_COUNT=$((SCHEMA_AUDIT_ERROR_COUNT + 1)) ;;
+          skipped) SCHEMA_AUDIT_SKIPPED_COUNT=$((SCHEMA_AUDIT_SKIPPED_COUNT + 1)) ;;
+        esac
+        SCHEMA_AUDIT_FAILED_LIST+="${SCHEMA_AUDIT_FAILED_LIST:+,}${SCHEMA_AUDIT_QUERY_NAMES[$i]}" ;;
     esac
   done
 
+  local catalog_sql=""
   if [ "$r_tables_combined" = "__REUSED__" ]; then
     :
   elif [ -z "$r_tables_combined" ] || \
-       printf '%s' "$r_tables_combined" | grep -q "'count', NULL"; then
+       grep -q "'count', NULL" <<< "$r_tables_combined"; then
     local stub_err
     stub_err="${r_tables_combined:-JSON_OBJECT('count', NULL, 'error', 'tables_combined: no result')}"
     engine_expr="$stub_err"
@@ -1839,15 +1910,17 @@ SELECT JSON_OBJECT(
     idx_gt_data_expr="$stub_err"
     large_tables_expr="$stub_err"
   else
-    engine_expr="JSON_EXTRACT($r_tables_combined, '\$.data_size_per_engine')"
-    schemas_expr="JSON_EXTRACT($r_tables_combined, '\$.schemas_by_size')"
-    top_tables_expr="JSON_EXTRACT($r_tables_combined, '\$.top_tables_by_size')"
-    frag_expr="JSON_EXTRACT($r_tables_combined, '\$.table_fragmentation')"
-    idx_gt_data_expr="JSON_EXTRACT($r_tables_combined, '\$.indexes_larger_than_data')"
-    large_tables_expr="JSON_EXTRACT($r_tables_combined, '\$.large_tables')"
+    catalog_sql="SET @mc_catalog = $r_tables_combined;"
+    engine_expr="JSON_EXTRACT(@mc_catalog, '\$.data_size_per_engine')"
+    schemas_expr="JSON_EXTRACT(@mc_catalog, '\$.schemas_by_size')"
+    top_tables_expr="JSON_EXTRACT(@mc_catalog, '\$.top_tables_by_size')"
+    frag_expr="JSON_EXTRACT(@mc_catalog, '\$.table_fragmentation')"
+    idx_gt_data_expr="JSON_EXTRACT(@mc_catalog, '\$.indexes_larger_than_data')"
+    large_tables_expr="JSON_EXTRACT(@mc_catalog, '\$.large_tables')"
   fi
 
   mysql_session <<SQL > "$file"
+$catalog_sql
 SELECT JSON_OBJECT(
   'collected_at', '$ts',
   'audit_timeout_sec', $timeout_sec,
@@ -1872,6 +1945,7 @@ SELECT JSON_OBJECT(
 SQL
 }
 
+# shellcheck disable=SC2034
 write_security_json() {
   local file="$1"
 
@@ -1929,8 +2003,13 @@ write_security_json() {
       OR EXISTS (SELECT 1 FROM mysql.user p WHERE p.user = 'PUBLIC' AND p.is_role = 'Y' AND p.%s = 'Y'))" \
       "$1" "$role_closure" "$1" "$1"
   }
+  local display_host="host" display_mu_host="mu.host"
+  if [ "$REDACT" = 1 ]; then
+    display_host="CASE WHEN host IN ('','%','localhost','127.0.0.1','::1') THEN host ELSE CONCAT('host-',LEFT(SHA2(host,256),12)) END"
+    display_mu_host="CASE WHEN mu.host IN ('','%','localhost','127.0.0.1','::1') THEN mu.host ELSE CONCAT('host-',LEFT(SHA2(mu.host,256),12)) END"
+  fi
   _priv_obj() {
-    printf '%s' "JSON_OBJECT('count', COUNT(*), 'users', JSON_ARRAYAGG(JSON_OBJECT('user', mu.user, 'host', mu.host,
+    printf '%s' "JSON_OBJECT('count', COUNT(*), 'users', JSON_ARRAYAGG(JSON_OBJECT('user', mu.user, 'host', $display_mu_host,
       'via', IF(mu.$1 = 'Y', NULL, NULLIF(CONCAT_WS(', ', ($role_closure
         SELECT GROUP_CONCAT(DISTINCT rc.r ORDER BY rc.r SEPARATOR ', ')
         FROM rc JOIN mysql.user r ON r.user = rc.r AND r.is_role = 'Y'
@@ -1946,7 +2025,7 @@ write_security_json() {
 
   local q_users_template="
 SELECT JSON_OBJECT('count', cnt,
-  'users', IFNULL((SELECT JSON_ARRAYAGG(JSON_OBJECT('user', user, 'host', host))
+  'users', IFNULL((SELECT JSON_ARRAYAGG(JSON_OBJECT('user', user, 'host', $display_host))
                    FROM ({SUBQUERY} LIMIT $DEFAULT_USER_LIMIT) lim), JSON_ARRAY()))
 FROM (SELECT COUNT(*) AS cnt FROM ({SUBQUERY}) c) summary;"
 
@@ -1997,6 +2076,10 @@ SELECT JSON_OBJECT(
   'skip_grant_tables',  (SELECT VARIABLE_VALUE FROM information_schema.GLOBAL_VARIABLES WHERE VARIABLE_NAME='skip_grant_tables'),
   'general_log',        (SELECT VARIABLE_VALUE FROM information_schema.GLOBAL_VARIABLES WHERE VARIABLE_NAME='general_log'));"
 
+  local log_error_sql="(SELECT VARIABLE_VALUE FROM information_schema.GLOBAL_VARIABLES WHERE VARIABLE_NAME='log_error')"
+  if [ "$REDACT" = 1 ]; then
+    log_error_sql="REPLACE($log_error_sql, @@hostname, CONCAT('host-', LEFT(SHA2(@@hostname, 256), 12)))"
+  fi
   local q_config_audit="
 SELECT JSON_OBJECT(
   'test_schema_exists',     CAST(EXISTS(SELECT 1 FROM information_schema.SCHEMATA WHERE SCHEMA_NAME='test') AS UNSIGNED),
@@ -2004,7 +2087,7 @@ SELECT JSON_OBJECT(
   'automatic_sp_privileges', (SELECT VARIABLE_VALUE FROM information_schema.GLOBAL_VARIABLES WHERE VARIABLE_NAME='automatic_sp_privileges'),
   'bind_address',            (SELECT VARIABLE_VALUE FROM information_schema.GLOBAL_VARIABLES WHERE VARIABLE_NAME='bind_address'),
   'have_ssl',                (SELECT VARIABLE_VALUE FROM information_schema.GLOBAL_VARIABLES WHERE VARIABLE_NAME='have_ssl'),
-  'log_error',               (SELECT VARIABLE_VALUE FROM information_schema.GLOBAL_VARIABLES WHERE VARIABLE_NAME='log_error'),
+  'log_error',               $log_error_sql,
   'log_error_verbosity',     (SELECT VARIABLE_VALUE FROM information_schema.GLOBAL_VARIABLES WHERE VARIABLE_NAME='log_error_verbosity'),
   'port',                    (SELECT VARIABLE_VALUE FROM information_schema.GLOBAL_VARIABLES WHERE VARIABLE_NAME='port'),
   'skip_show_database',      (SELECT VARIABLE_VALUE FROM information_schema.GLOBAL_VARIABLES WHERE VARIABLE_NAME='skip_show_database'),
@@ -2045,71 +2128,54 @@ SELECT JSON_OBJECT(
               AND $cred_filter
               AND (ssl_type IS NULL OR ssl_type NOT IN ('ANY','X509','SPECIFIED'))));"
 
-  local sec_pwd_eq sec_empty_pwd sec_native sec_empty_plugin sec_super
-  local sec_anon sec_wildcard sec_vp sec_ssl sec_globals sec_config sec_priv sec_remote_ssl
-  sec_pwd_eq=$(sql_value_from_query        "${q_users_template//\{SUBQUERY\}/$s_pwd_eq}"        "users_with_password_equal_username")
-  sec_empty_pwd=$(sql_value_from_query     "${q_users_template//\{SUBQUERY\}/$s_empty_pwd}"     "users_with_empty_password")
-  sec_native=$(sql_value_from_query        "${q_users_template//\{SUBQUERY\}/$s_native}"        "users_with_native_password_plugin")
-  sec_empty_plugin=$(sql_value_from_query  "${q_users_template//\{SUBQUERY\}/$s_empty_plugin}"  "users_with_empty_auth_plugin")
-  sec_super=$(sql_value_from_query         "${q_users_template//\{SUBQUERY\}/$s_super}"         "users_with_super_privilege")
-  sec_anon=$(sql_value_from_query          "${q_users_template//\{SUBQUERY\}/$s_anon}"          "anonymous_users")
-  sec_wildcard=$(sql_value_from_query      "${q_users_template//\{SUBQUERY\}/$s_wildcard}"      "admins_with_wildcard_host")
-  sec_vp=$(sql_value_from_query            "$q_validate_password"                                "validate_password")
-  sec_ssl=$(sql_value_from_query           "$q_ssl_enforce"                                      "ssl_enforcement")
-  sec_globals=$(sql_value_from_query       "$q_risky_globals"                                    "risky_globals")
-  sec_config=$(sql_value_from_query        "$q_config_audit"                                     "config_audit")
-  sec_priv=$(sql_value_from_query          "$q_priv_audit"                                       "priv_audit")
-  sec_remote_ssl=$(sql_value_from_query    "$q_remote_ssl"                                       "remote_users_ssl")
-  local sec_pw_policy sec_failed_login sec_tls
-  sec_pw_policy=$(sql_value_from_query     "$q_password_policy"                                  "password_policy")
-  sec_failed_login=$(sql_value_from_query  "$q_failed_login"                                     "failed_login_protection")
-  sec_tls=$(sql_value_from_query           "$q_tls_config"                                       "tls_config")
-
+  local -a checks=(
+    users_with_password_equal_username:s_pwd_eq
+    users_with_empty_password:s_empty_pwd
+    users_with_native_password_plugin:s_native
+    users_with_empty_auth_plugin:s_empty_plugin
+    users_with_super_privilege:s_super
+    anonymous_users:s_anon
+    admins_with_wildcard_host:s_wildcard
+    validate_password:q_validate_password
+    ssl_enforcement:q_ssl_enforce
+    risky_globals:q_risky_globals
+    config_audit:q_config_audit
+    priv_audit:q_priv_audit
+    remote_users_ssl:q_remote_ssl
+    password_policy:q_password_policy
+    failed_login_protection:q_failed_login
+    tls_config:q_tls_config
+  )
+  local spec key var sql val fields="" error
   SEC_AUDIT_TOTAL=0; SEC_AUDIT_FAILED=()
-  local _sv
-  for _sv in "$sec_pwd_eq" "$sec_empty_pwd" "$sec_native" "$sec_empty_plugin" "$sec_super" "$sec_anon" "$sec_wildcard" "$sec_vp" "$sec_ssl" "$sec_globals" "$sec_config" "$sec_priv" "$sec_remote_ssl" "$sec_pw_policy" "$sec_failed_login" "$sec_tls"; do
-    SEC_AUDIT_TOTAL=$((SEC_AUDIT_TOTAL + 1))
-    case "$_sv" in
-      "JSON_OBJECT('count', NULL, 'error', '"*)
-        _sv="${_sv#"JSON_OBJECT('count', NULL, 'error', '"}"
-        SEC_AUDIT_FAILED+=("${_sv%"')"}")
-        ;;
-    esac
+  for spec in "${checks[@]}"; do
+    key="${spec%%:*}"; var="${spec#*:}"; sql="${!var}"
+    if [ "$var" = s_pwd_eq ] && ! mysql_query "SELECT SHA1('')" >/dev/null 2>&1; then
+      val="JSON_OBJECT('count', NULL, 'not_applicable', 'SHA1() unavailable or probe failed')"
+    else
+      case "$var" in s_*) sql="${q_users_template//\{SUBQUERY\}/$sql}" ;; esac
+      sql="SET STATEMENT group_concat_max_len=4294967295 FOR $sql"
+      val=$(sql_value_from_query "$sql" "$key") || return 1
+      SEC_AUDIT_TOTAL=$((SEC_AUDIT_TOTAL + 1))
+      case "$val" in
+        "JSON_OBJECT('count', NULL, 'error', '"*)
+          error="${val#"JSON_OBJECT('count', NULL, 'error', '"}"
+          SEC_AUDIT_FAILED+=("${error%"')"}") ;;
+      esac
+    fi
+    fields+="${fields:+,}'$key', $val"
   done
-
-  local conn_host_sql="NULL"
-  [ -n "${CONN_HOST:-}" ] && conn_host_sql="$(printf "'%s'" "$(sql_escape "$CONN_HOST")")"
-  local host_sql="@@hostname"
-  if [ "$REDACT" = "1" ]; then
-    host_sql="'$(redact_host "${HOSTNAME_S:-}")'"
-    [ -n "${CONN_HOST:-}" ] && conn_host_sql="'$(redact_host "$CONN_HOST")'"
-  fi
+  local conn_host_sql host_sql
+  _host_expressions
 
   mysql_session <<SQL > "$file"
 SELECT JSON_OBJECT(
-  'collection_timestamp', DATE_FORMAT(SYSDATE(6), '%Y-%m-%dT%H:%i:%s.%fZ'),
+  'collection_timestamp', DATE_FORMAT(UTC_TIMESTAMP(6), '%Y-%m-%dT%H:%i:%s.%fZ'),
   'host',               $host_sql,
   'connection_host',    $conn_host_sql,
   'mysql_version',      @@version,
   'schema_version',     1,
-  'security_checks', JSON_OBJECT(
-    'users_with_password_equal_username', $sec_pwd_eq,
-    'users_with_empty_password',          $sec_empty_pwd,
-    'users_with_native_password_plugin',  $sec_native,
-    'users_with_empty_auth_plugin',       $sec_empty_plugin,
-    'users_with_super_privilege',         $sec_super,
-    'anonymous_users',                    $sec_anon,
-    'admins_with_wildcard_host',          $sec_wildcard,
-    'validate_password',                  $sec_vp,
-    'ssl_enforcement',                    $sec_ssl,
-    'risky_globals',                      $sec_globals,
-    'config_audit',                       $sec_config,
-    'priv_audit',                         $sec_priv,
-    'remote_users_ssl',                   $sec_remote_ssl,
-    'password_policy',                    $sec_pw_policy,
-    'failed_login_protection',            $sec_failed_login,
-    'tls_config',                         $sec_tls
-  )
+  'security_checks', JSON_OBJECT($fields)
 );
 SQL
 }
@@ -2124,15 +2190,15 @@ check_process_grant() {
   local current_user grantee
   _audit_identity
   {
-    printf '\n%s┏%s┓%s\n' "$C_RED" "$RULE" "$C_RESET"
-    printf '%s┃%s  %s⚠ %s cannot run — missing grant%s\n' "$C_RED" "$C_RESET" "$C_BOLD" "$what" "$C_RESET"
-    printf '%s┃%s\n' "$C_RED" "$C_RESET"
-    printf '%s┃%s  Connected as: %s\n' "$C_RED" "$C_RESET" "$current_user"
-    printf '%s┃%s    • PROCESS — InnoDB metrics and engine status need it\n' "$C_RED" "$C_RESET"
-    printf '%s┃%s\n' "$C_RED" "$C_RESET"
-    printf '%s┃%s  Run this as a privileged user, then retry:\n' "$C_RED" "$C_RESET"
-    printf '%s┃%s    %sGRANT PROCESS ON *.* TO %s;%s\n' "$C_RED" "$C_RESET" "$C_GREEN" "$grantee" "$C_RESET"
-    printf '%s┗%s┛%s\n' "$C_RED" "$RULE" "$C_RESET"
+    _panel_open "$C_RED"
+    _panel_row "$C_RED" '  %s⚠ %s cannot run — missing grant%s' "$C_BOLD" "$what" "$C_RESET"
+    _panel_row "$C_RED" ''
+    _panel_row "$C_RED" '  Connected as: %s' "$current_user"
+    _panel_row "$C_RED" '    • PROCESS — InnoDB metrics and engine status need it'
+    _panel_row "$C_RED" ''
+    _panel_row "$C_RED" '  Run this as a privileged user, then retry:'
+    _panel_row "$C_RED" '    %sGRANT PROCESS ON *.* TO %s;%s' "$C_GREEN" "$grantee" "$C_RESET"
+    _panel_close "$C_RED"
   } >&2
   return 1
 }
@@ -2149,21 +2215,18 @@ _audit_identity() {
 _missing_grants_box() {
   local m g
   {
-    printf '\n%s┏%s┓%s\n' "$C_RED" "$RULE" "$C_RESET"
-    printf '%s┃%s  %s⚠ %s cannot proceed — missing grants%s\n' \
-      "$C_RED" "$C_RESET" "$C_BOLD" "$1" "$C_RESET"
-    printf '%s┃%s  Connected as: %s%s%s\n' \
-      "$C_RED" "$C_RESET" "$C_BOLD" "$current_user" "$C_RESET"
-    printf '%s┃%s\n' "$C_RED" "$C_RESET"
+    _panel_open "$C_RED"
+    _panel_row "$C_RED" '  %s⚠ %s cannot proceed — missing grants%s' "$C_BOLD" "$1" "$C_RESET"
+    _panel_row "$C_RED" '  Connected as: %s%s%s' "$C_BOLD" "$current_user" "$C_RESET"
+    _panel_row "$C_RED" ''
     for m in "${missing[@]}"; do
-      printf '%s┃%s    • %s\n' "$C_RED" "$C_RESET" "$m"
+      _panel_row "$C_RED" '    • %s' "$m"
     done
-    printf '%s┃%s\n' "$C_RED" "$C_RESET"
-    printf '%s┃%s  Run these GRANT statements as a privileged user, then retry:\n' \
-      "$C_RED" "$C_RESET"
-    printf '%s┃%s\n' "$C_RED" "$C_RESET"
+    _panel_row "$C_RED" ''
+    _panel_row "$C_RED" '  Run these GRANT statements as a privileged user, then retry:'
+    _panel_row "$C_RED" ''
     for g in "${grants[@]}" ${2:+"$2"}; do
-      printf '%s┃%s    %s%s%s\n' "$C_RED" "$C_RESET" "$C_GREEN" "$g" "$C_RESET"
+      _panel_row "$C_RED" '    %s%s%s' "$C_GREEN" "$g" "$C_RESET"
     done
     printf '%s┗%s┛%s\n\n' "$C_RED" "$RULE" "$C_RESET"
   } >&2
@@ -2176,25 +2239,19 @@ check_security_grants() {
   local missing=()
   local grants=()
 
-  _sec_probe() {
-    mysql_query "$1" >/dev/null 2>&1
-  }
-
-  if ! _sec_probe "SELECT 1 FROM mysql.user LIMIT 1"; then
-    missing+=("mysql.user not readable — every user-list / privilege check needs this")
-    grants+=("GRANT SELECT ON mysql.user TO $grantee;")
-  fi
-
-  if ! _sec_probe "SELECT 1 FROM mysql.roles_mapping LIMIT 1"; then
-    missing+=("mysql.roles_mapping not readable — privileges held through roles need this")
-    grants+=("GRANT SELECT ON mysql.roles_mapping TO $grantee;")
-  fi
+  local table
+  for table in user roles_mapping; do
+    if ! mysql_query "SELECT 1 FROM mysql.$table LIMIT 1" >/dev/null 2>&1; then
+      missing+=("mysql.$table could not be read")
+      grants+=("GRANT SELECT ON mysql.$table TO $grantee;")
+    fi
+  done
 
   if [ ${#missing[@]} -eq 0 ]; then
     return 0
   fi
 
-  _missing_grants_box "Security audit" "FLUSH PRIVILEGES;"
+  _missing_grants_box "Security audit"
   return 1
 }
 
@@ -2210,7 +2267,7 @@ timestamp() {
 
 run_oneshot_mode() {
   local out_dir ts host_tag
-  out_dir=$(determine_output_dir)
+  out_dir=$(determine_output_dir) || return 1
   ts=$(timestamp)
   host_tag="${HOSTNAME_FILE:-mysql}"
 
@@ -2219,16 +2276,9 @@ run_oneshot_mode() {
   local f_checks="$out_dir/mysql_checks_${host_tag}_${ts}.json"
   local f_innodb_eng="$out_dir/mysql_innodb_engine_${host_tag}_${ts}.json"
 
-  if [ "${DEFER_BUNDLE:-0}" = "1" ]; then
-    local prior
-    for prior in "$out_dir"/mysql_global_status_*.json \
-                 "$out_dir"/mysql_global_variables_*.json \
-                 "$out_dir"/mysql_checks_*.json \
-                 "$out_dir"/mysql_innodb_engine_*.json; do
-      [ -f "$prior" ] || continue
-      case "${prior##*/}" in *time_series*) continue ;; esac
-      rm -f "$prior"
-    done
+  if [ -e "$f_status" ] || [ -e "$out_dir/mysql_collector_${host_tag}_${ts}.tar.gz" ]; then
+    echo "Snapshot timestamp already in use. Retry in a second." >&2
+    return 1
   fi
 
   printf '  %s[1/4]%s collecting global status...\n' "$C_DIM" "$C_RESET" >&2
@@ -2241,8 +2291,12 @@ run_oneshot_mode() {
   finalize_innodb_events "$out_dir" "$f_innodb_eng" || true
 
   if [ "${DEFER_BUNDLE:-0}" = "1" ]; then
-    state_init "$out_dir"
-    state_set "one_time_completed_at=$(now_iso)"
+    _drop_prior_audits "$out_dir" mysql_global_status "$f_status"
+    _drop_prior_audits "$out_dir" mysql_global_variables "$f_vars"
+    _drop_prior_audits "$out_dir" mysql_checks "$f_checks"
+    [ ! -s "$f_innodb_eng" ] || _drop_prior_audits "$out_dir" mysql_innodb_engine "$f_innodb_eng"
+    state_init "$out_dir" || return 1
+    state_set "one_time_mode=single" "one_time_completed_at=$(now_iso)" "session_id=$ts" || return 1
     {
       printf '\n  %s✓ JSON files written to%s %s  (bundle created by [6] Finish)\n' "$C_GREEN" "$C_RESET" "$out_dir"
       printf '      %s%s%s\n'  "$C_DIM" "${f_status##*/}" "$C_RESET"
@@ -2262,23 +2316,17 @@ run_oneshot_mode() {
       "$C_RED" "$C_RESET" "$out_dir" >&2
     return 1
   fi
-  local -a tar_inputs=(
-    "$(basename "$f_status")"
-    "$(basename "$f_vars")"
-    "$(basename "$f_checks")"
-  )
-  [ -f "$f_innodb_eng" ] && tar_inputs+=("$(basename "$f_innodb_eng")")
-  [ -f "$f_manifest" ] && tar_inputs+=("manifest.json")
-  if COPYFILE_DISABLE=1 tar -czf "$bundle.tmp" -C "$out_dir" "${tar_inputs[@]}" \
-     && [ -f "$bundle.tmp" ] && mv -f "$bundle.tmp" "$bundle"; then
+  local -a tar_inputs=("${f_status##*/}" "${f_vars##*/}" "${f_checks##*/}" manifest.json)
+  [ ! -s "$f_innodb_eng" ] || tar_inputs+=("${f_innodb_eng##*/}")
+  if _tar_atomic "$bundle" "$out_dir" "${tar_inputs[@]}"; then
     rm -f "$f_status" "$f_vars" "$f_checks" "$f_innodb_eng" "$f_manifest"
 
     local size size_bytes
     size="$(file_size_human "$bundle")"
-    size_bytes=$(stat -f%z "$bundle" 2>/dev/null || stat -c%s "$bundle" 2>/dev/null || echo 0)
+    size_bytes=$(_file_bytes "$bundle")
     state_init "$out_dir"
     state_set \
-      "one_time_completed_at=$(now_iso)" \
+      "one_time_mode=single" "one_time_completed_at=$(now_iso)" \
       "one_time_size_bytes=$size_bytes" \
       "last_bundle=$bundle"
     {
@@ -2289,7 +2337,6 @@ run_oneshot_mode() {
     return 0
   fi
 
-  rm -f "$bundle.tmp" 2>/dev/null || true
   printf '\n  %s✗ bundle creation failed%s — loose JSONs kept in %s\n\n' \
     "$C_RED" "$C_RESET" "$out_dir" >&2
   return 1
@@ -2314,7 +2361,7 @@ _pair_extract_uptime() {
 import json, sys
 try:
     d = json.load(open(sys.argv[1]))
-    print(int(float(d.get("Uptime", 0))))
+    print(int(float(d["Uptime"])))
 except Exception:
     print("")
 ' "$f" 2>/dev/null || echo ""
@@ -2354,7 +2401,7 @@ _pair_build_bundle() {
   ts=$(timestamp)
   bundle="$out_dir/mysql_collector_pair_${host_tag}_${ts}.tar.gz"
 
-  _pair_write_manifest "$out_dir"
+  _pair_write_manifest "$out_dir" || return 1
 
   if [ ! -d "$out_dir/snap1" ] || [ ! -d "$out_dir/snap2" ]; then
     echo "_pair_build_bundle: missing snap1 or snap2 dir under $out_dir" >&2
@@ -2380,14 +2427,14 @@ _pair_build_bundle() {
 
 _pair_after_snap2() {
   local out_dir="$1" elapsed="$2" snap2_uptime restart_flag=0 bundle size_bytes
-  state_set "one_time_second_snap_at=$(now_iso)"
+  state_set "one_time_second_snap_at=$(now_iso)" || return 1
   snap2_uptime=$(_pair_extract_uptime "$out_dir/snap2")
   if [ -n "$snap2_uptime" ] && [ "$elapsed" -gt 0 ] && [ "$snap2_uptime" -lt "$elapsed" ]; then
     restart_flag=1
   fi
-  state_set "one_time_pair_restart_warning=$restart_flag"
+  state_set "one_time_pair_restart_warning=$restart_flag" || return 1
   bundle=$(_pair_build_bundle "$out_dir") || return 1
-  size_bytes=$(stat -f%z "$bundle" 2>/dev/null || stat -c%s "$bundle" 2>/dev/null || echo 0)
+  size_bytes=$(_file_bytes "$bundle")
   state_set \
     "one_time_completed_at=$(now_iso)" \
     "one_time_size_bytes=$size_bytes" \
@@ -2403,6 +2450,14 @@ run_oneshot_pair_start() {
   out_dir=$(determine_output_dir) || return 1
   ts=$(timestamp)
   host_tag="${HOSTNAME_FILE:-mysql}"
+  if [ ! -f "$CONN_DEFAULTS_FILE" ]; then
+    echo 'Paired snapshots need an option file or a wizard connection.' >&2
+    return 1
+  fi
+  if [ -e "$out_dir/snap2" ] || ! mkdir "$out_dir/snap1"; then
+    echo 'A paired snapshot already exists. Finish or recover it before starting another.' >&2
+    return 1
+  fi
 
   printf '\n  %s[1/2]%s taking snap 1...\n' "$C_DIM" "$C_RESET" >&2
   if ! _take_pair_snapshot "$out_dir" 1; then
@@ -2412,23 +2467,35 @@ run_oneshot_pair_start() {
   fi
 
   local persistent_cnf="$out_dir/auth.cnf"
+  if [ -e "$persistent_cnf" ] || [ -L "$persistent_cnf" ]; then
+    echo 'An auth.cnf already exists. Resolve the saved pair before starting another.' >&2
+    rm -rf "$out_dir/snap1"
+    return 1
+  fi
   if [ -n "${CONN_DEFAULTS_FILE:-}" ] && [ -f "$CONN_DEFAULTS_FILE" ]; then
-    cp "$CONN_DEFAULTS_FILE" "$persistent_cnf"
-    chmod 600 "$persistent_cnf"
+    if ! (umask 077; set -C; cat "$CONN_DEFAULTS_FILE" > "$persistent_cnf"); then
+      rm -f "$persistent_cnf"
+      rm -rf "$out_dir/snap1"
+      echo 'Could not save pair credentials. Snap 1 was removed.' >&2
+      return 1
+    fi
   else
-    printf '  %s✗ no credentials available for the background scheduler%s\n' "$C_RED" "$C_RESET" >&2
     rm -rf "$out_dir/snap1"
     return 1
   fi
 
-  state_init "$out_dir"
-  state_set \
+  if ! state_init "$out_dir" || ! state_set \
     "one_time_mode=pair" \
     "one_time_pair_duration_sec=${duration_sec}" \
     "one_time_first_snap_at=$(now_iso)" \
     "one_time_second_snap_at=" \
     "one_time_completed_at=" \
-    "one_time_pair_restart_warning="
+    "one_time_pair_restart_warning="; then
+    rm -f "$persistent_cnf"
+    rm -rf "$out_dir/snap1"
+    echo 'Could not record the pair. Snap 1 was removed.' >&2
+    return 1
+  fi
 
   local pidfile="$out_dir/mysql_collector_pair_${host_tag}_${ts}.pid"
   local -a child_args=(
@@ -2436,20 +2503,33 @@ run_oneshot_pair_start() {
     --defaults-file="$persistent_cnf"
     --output-dir="${OUTPUT_ROOT:-$out_dir}"
   )
-  [ -n "${CONN_HOST:-}" ] && child_args+=(--host="$CONN_HOST")
-  [ -n "${CONN_USER:-}" ] && child_args+=(--user="$CONN_USER")
-  [ "$REDACT" = "1" ] && child_args+=(--redact)
+  _child_overrides
 
   _detach_prefix
   PAIR_DURATION_SEC="$duration_sec" \
   PAIR_PIDFILE="$pidfile" \
-    nohup ${DETACH_PREFIX[@]+"${DETACH_PREFIX[@]}"} "$SCRIPT_PATH" "${child_args[@]}" </dev/null \
+    nohup ${DETACH_PREFIX[@]+"${DETACH_PREFIX[@]}"} bash "$SCRIPT_PATH" "${child_args[@]}" </dev/null \
       > "$out_dir/pair_finalizer.log" 2>&1 &
   local pid=$!
   disown 2>/dev/null || true
+  state_set "one_time_pair_pid=$pid" "one_time_pair_pidfile=$pidfile" || true
 
-  echo "$pid" > "$pidfile"
-  state_set "one_time_pair_pid=$pid" "one_time_pair_pidfile=$pidfile"
+  local attempt
+  for ((attempt=0; attempt<300; attempt++)); do
+    if [ -s "$pidfile" ] && [ "$(cat "$pidfile")" = "$pid" ]; then break; fi
+    if ! kill -0 "$pid" 2>/dev/null; then
+      rm -f "$persistent_cnf"
+      state_set "one_time_pair_pid=" "one_time_pair_pidfile=" || true
+      echo "Scheduler exited. See $out_dir/pair_finalizer.log" >&2
+      return 1
+    fi
+    sleep .1
+  done
+  if [ "$attempt" -eq 300 ]; then
+    echo "Scheduler startup pending (pid $pid). Check [4] before retrying." >&2
+    return 1
+  fi
+  state_init "$out_dir" || return 1
 
   local _due_epoch _due_at
   _due_epoch=$(( $(date +%s) + duration_sec ))
@@ -2477,24 +2557,28 @@ pair_finalizer_main() {
   local duration_sec="${PAIR_DURATION_SEC:-86400}"
   local pidfile="${PAIR_PIDFILE:-}"
 
-  if [ -n "$pidfile" ]; then echo $$ > "$pidfile"; fi
-
   PAIR_CLEANUP_DIR="$out_dir"
   PAIR_CLEANUP_PIDFILE="$pidfile"
   trap '_pair_finalizer_cleanup' EXIT
 
   PAIR_TERM_REQUESTED=0
   trap 'PAIR_TERM_REQUESTED=1' TERM INT
-
+  if [ -n "$pidfile" ]; then
+    state_init "$out_dir" && state_set "one_time_pair_pid=$$" "one_time_pair_pidfile=$pidfile" || exit 1
+    echo "$$" > "$pidfile" || exit 1
+  fi
   local sleep_chunk=60
   [ "$duration_sec" -lt "$sleep_chunk" ] && sleep_chunk="$duration_sec"
   local start_epoch elapsed=0 _sleep_pid
   start_epoch=$(date +%s)
   while [ "$elapsed" -lt "$duration_sec" ] && [ "$PAIR_TERM_REQUESTED" -eq 0 ]; do
+    [ "$((duration_sec - elapsed))" -ge "$sleep_chunk" ] || sleep_chunk=$((duration_sec - elapsed))
     sleep "$sleep_chunk" &
     _sleep_pid=$!
-    wait "$_sleep_pid" || true
-    kill "$_sleep_pid" 2>/dev/null || true
+    if ! wait "$_sleep_pid"; then
+      kill "$_sleep_pid" 2>/dev/null || true
+      wait "$_sleep_pid" 2>/dev/null || true
+    fi
     elapsed=$(( $(date +%s) - start_epoch ))
   done
 
@@ -2512,6 +2596,7 @@ pair_finalizer_main() {
   exit 0
 }
 
+# shellcheck disable=SC2034
 pair_finalize_now() {
   local out_dir="${OUTPUT_DIR:-$PWD}"
   state_init "$out_dir"
@@ -2528,19 +2613,15 @@ pair_finalize_now() {
     if kill -0 "$pid" 2>/dev/null; then
       printf '  %s⚠ bg finalizer did not exit within 90s — killing%s\n' \
         "$C_YELLOW" "$C_RESET" >&2
-      kill -KILL "$pid" 2>/dev/null || true
+      collector_pid "$pid" && kill -KILL "$pid" 2>/dev/null || true
       [ -n "$pidfile" ] && rm -f "$pidfile"
-      local _locked=0 _k
-      _state_lock "$STATE_FILE" && _locked=1
-      _state_load 2>/dev/null || true
-      if [ "$(state_get one_time_pair_pid)" = "$pid" ]; then
+      _state_lock "$STATE_FILE" || return 1
+      if _state_load && [ "$STATE_ONE_TIME_PAIR_PID" = "$pid" ]; then
         rm -f "$out_dir/auth.cnf"
-        for _k in one_time_pair_pid one_time_pair_pidfile; do
-          printf -v "$(_state_varname "$_k")" '%s' ""
-        done
+        STATE_ONE_TIME_PAIR_PID=""; STATE_ONE_TIME_PAIR_PIDFILE=""
         _state_flush 2>/dev/null || true
       fi
-      if [ "$_locked" = 1 ]; then _state_unlock "$STATE_FILE"; fi
+      _state_unlock "$STATE_FILE"
     fi
   else
     printf '  %s⚠ background scheduler not running — taking snap 2 inline%s\n' \
@@ -2583,11 +2664,12 @@ launch_background_sampler() {
 
   local child_cred_dir child_cnf
   child_cred_dir=$(mktemp -d -t mysql_collector_child.XXXXXX) || return 1
-  chmod 700 "$child_cred_dir"
-  echo "$$" > "$child_cred_dir/owner.pid"
+  chmod 700 "$child_cred_dir" || { rmdir "$child_cred_dir"; return 1; }
+  echo "$$" > "$child_cred_dir/owner.pid" || { rm -rf "$child_cred_dir"; return 1; }
   child_cnf="$child_cred_dir/.my.cnf"
-  cp "$CONN_DEFAULTS_FILE" "$child_cnf"
-  chmod 600 "$child_cnf"
+  if ! cp "$CONN_DEFAULTS_FILE" "$child_cnf" || ! chmod 600 "$child_cnf"; then
+    rm -rf "$child_cred_dir"; return 1
+  fi
 
   local -a child_args=(
     --mode=timeseries
@@ -2596,27 +2678,20 @@ launch_background_sampler() {
     --interval="$interval"
     --cleanup-self-cred
   )
-  [ -n "${CONN_HOST:-}" ] && child_args+=(--host="$CONN_HOST")
-  [ -n "${CONN_USER:-}" ] && child_args+=(--user="$CONN_USER")
-  [ "$REDACT" = "1" ] && child_args+=(--redact)
+  _child_overrides
   [ -n "$duration" ] && child_args+=(--duration="$duration")
 
-  local _pre_pf=" " pf
-  for pf in "$OUTPUT_DIR"/mysql_collector_time_series_*.pid; do
-    [ -f "$pf" ] && _pre_pf="${_pre_pf}${pf} "
-  done
-
   _detach_prefix
-  nohup ${DETACH_PREFIX[@]+"${DETACH_PREFIX[@]}"} "$SCRIPT_PATH" "${child_args[@]}" </dev/null >/dev/null 2>&1 &
+  nohup ${DETACH_PREFIX[@]+"${DETACH_PREFIX[@]}"} bash "$SCRIPT_PATH" "${child_args[@]}" </dev/null >/dev/null 2>&1 &
   local pid=$!
   disown 2>/dev/null || true
   echo "$pid" > "$child_cred_dir/owner.pid"
 
-  local waited=0 found=0
+  local waited=0 found=0 pf
   while [ "$waited" -lt 30 ]; do
     for pf in "$OUTPUT_DIR"/mysql_collector_time_series_*.pid; do
       [ -f "$pf" ] || continue
-      case "$_pre_pf" in *" $pf "*) continue ;; esac
+      [ "$(cat "$pf" 2>/dev/null)" = "$pid" ] || continue
       found=1
       break
     done
@@ -2632,8 +2707,12 @@ launch_background_sampler() {
     printf '  %s[1] shows live samples, [6] ends the collector and builds the bundle%s\n' "$C_DIM" "$C_RESET" >&2
     return 0
   fi
-  printf '\n  %s✗ background sampler failed to start%s (child exited during setup)\n' \
-    "$C_RED" "$C_RESET" >&2
+  if kill -0 "$pid" 2>/dev/null; then
+    printf '  Startup still pending after 30s. Check [4] before retrying (pid %s).\n' "$pid" >&2
+    return 1
+  fi
+  rm -rf "$child_cred_dir"
+  printf '\n  %s✗ background sampler exited during setup%s\n' "$C_RED" "$C_RESET" >&2
   printf '  %sCheck connectivity / grants and try again.%s\n' "$C_DIM" "$C_RESET" >&2
   return 1
 }
@@ -2656,14 +2735,14 @@ _live_samples() {
     local p_up="" p_q="" p_rr="" p_rd="" p_dl="" qps hit ddl
     while IFS= read -r line; do
       ts=""; up=""; q=""; tr=""; tc=""; rr=""; rd=""; dl=""
-      [[ $line =~ \"ts\":\"([^\"]+)\" ]] && ts="${BASH_REMATCH[1]}"
-      [[ $line =~ \"uptime\":([0-9]+) ]] && up="${BASH_REMATCH[1]}"
-      [[ $line =~ \"Questions\":\"([0-9]+)\" ]] && q="${BASH_REMATCH[1]}"
-      [[ $line =~ \"Threads_running\":\"([0-9]+)\" ]] && tr="${BASH_REMATCH[1]}"
-      [[ $line =~ \"Threads_connected\":\"([0-9]+)\" ]] && tc="${BASH_REMATCH[1]}"
-      [[ $line =~ \"Innodb_buffer_pool_read_requests\":\"([0-9]+)\" ]] && rr="${BASH_REMATCH[1]}"
-      [[ $line =~ \"Innodb_buffer_pool_reads\":\"([0-9]+)\" ]] && rd="${BASH_REMATCH[1]}"
-      [[ $line =~ \"deadlocks\":[[:space:]]*([0-9]+) ]] && dl="${BASH_REMATCH[1]}"
+      [[ $line =~ \"ts\"[[:space:]]*:[[:space:]]*\"([^\"]+)\" ]] && ts="${BASH_REMATCH[1]}"
+      [[ $line =~ \"uptime\"[[:space:]]*:[[:space:]]*([0-9]+) ]] && up="${BASH_REMATCH[1]}"
+      [[ $line =~ \"Questions\"[[:space:]]*:[[:space:]]*\"([0-9]+)\" ]] && q="${BASH_REMATCH[1]}"
+      [[ $line =~ \"Threads_running\"[[:space:]]*:[[:space:]]*\"([0-9]+)\" ]] && tr="${BASH_REMATCH[1]}"
+      [[ $line =~ \"Threads_connected\"[[:space:]]*:[[:space:]]*\"([0-9]+)\" ]] && tc="${BASH_REMATCH[1]}"
+      [[ $line =~ \"Innodb_buffer_pool_read_requests\"[[:space:]]*:[[:space:]]*\"([0-9]+)\" ]] && rr="${BASH_REMATCH[1]}"
+      [[ $line =~ \"Innodb_buffer_pool_reads\"[[:space:]]*:[[:space:]]*\"([0-9]+)\" ]] && rd="${BASH_REMATCH[1]}"
+      [[ $line =~ \"deadlocks\"[[:space:]]*:[[:space:]]*([0-9]+) ]] && dl="${BASH_REMATCH[1]}"
       [ -n "$ts" ] || continue
       t="$(_fmt_local_ts "$ts")"; t="${t#* }"
       qps="-"; hit="-"; ddl="-"
@@ -2696,6 +2775,18 @@ _detach_prefix() {
   fi
 }
 
+_session_json_names() {
+  local dir="$1" f
+  for f in "$dir"/mysql_{global_status,global_variables,checks,security,schema,top_queries,innodb_engine}_*.json; do
+    [ -f "$f" ] || continue
+    case "${f##*/}" in *time_series*) continue ;; esac
+    printf '%s\n' "${f##*/}"
+  done
+  return 0
+}
+
+_has_session_json() { [ -n "$(_session_json_names "$1")" ]; }
+
 _source_has_finalize_work() {
   local dir="$1"
   [ -d "$dir" ] || return 1
@@ -2703,19 +2794,9 @@ _source_has_finalize_work() {
   for p in "$dir"/mysql_collector_time_series_*.pid "$dir"/mysql_collector_pair_*.pid; do
     [ -f "$p" ] || continue
     pid_val=$(cat "$p" 2>/dev/null || true)
-    [ -n "$pid_val" ] && kill -0 "$pid_val" 2>/dev/null && return 0
+    [ -n "$pid_val" ] && collector_pid "$pid_val" && return 0
   done
-  for p in "$dir"/mysql_global_status_*.json \
-           "$dir"/mysql_global_variables_*.json \
-           "$dir"/mysql_checks_*.json \
-           "$dir"/mysql_schema_*.json \
-           "$dir"/mysql_security_*.json \
-           "$dir"/mysql_top_queries_*.json \
-           "$dir"/mysql_innodb_engine_*.json; do
-    [ -f "$p" ] || continue
-    case "${p##*/}" in *time_series*) continue ;; esac
-    return 0
-  done
+  _has_session_json "$dir" && return 0
   for p in "$dir"/mysql_global_status_time_series_*.ndjson "$dir"/mysql_global_status_time_series_*.ndjson.gz; do
     [ -f "$p" ] && return 0
   done
@@ -2765,14 +2846,10 @@ finalize_session() {
   local quiet="${1:-}"
 
   local subs=() d
-  if [ -d "${OUTPUT_ROOT:-}" ]; then
-    for d in "$OUTPUT_ROOT"/*/; do
-      [ -d "$d" ] || continue
-      [ -f "${d}.collector_state.json" ] || continue
-      _source_has_finalize_work "${d%/}" || continue
-      subs+=("${d%/}")
-    done
-  fi
+  while IFS= read -r d; do
+    [ -f "$d/.collector_state.json" ] || continue
+    _source_has_finalize_work "$d" && subs+=("$d")
+  done < <(_session_dirs)
 
   if [ "${#subs[@]}" -ge 2 ] && [ "$quiet" != "quiet" ]; then
     _finalize_multi_source "$quiet" "${subs[@]}"
@@ -2788,6 +2865,16 @@ finalize_session() {
   _finalize_one_source "$dir" "$quiet"
 }
 
+_recover_ts_manifest() (
+  local dir="$1" suffix="$2"
+  INTERVAL_RAW=""; DURATION_RAW=""; HOSTNAME_S=""; HOSTNAME_FILE="unknown"
+  if load_state_file "$dir/mysql_collector_time_series_$suffix.state"; then
+    INTERVAL_RAW="$ST_INTERVAL_SEC"; DURATION_RAW="$ST_DURATION_SEC"
+    HOSTNAME_S="$ST_SERVER_HOST"
+  fi
+  MC_RECOVERY=1 write_manifest_json "$dir/manifest.json" timeseries
+)
+
 _package_dead_ts_samples() {
   local dir="$1" nd suffix pf pid bundle f rc=1
   for nd in "$dir"/mysql_global_status_time_series_*.ndjson "$dir"/mysql_global_status_time_series_*.ndjson.gz; do
@@ -2798,8 +2885,13 @@ _package_dead_ts_samples() {
     suffix="${suffix%.ndjson}"
     pf="$dir/mysql_collector_time_series_${suffix}.pid"
     pid="$(cat "$pf" 2>/dev/null || true)"
-    [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null && continue
-    case "$nd" in *.gz) ;; *) gzip -f "$nd" 2>/dev/null || continue; nd="$nd.gz" ;; esac
+    [ -n "$pid" ] && collector_pid "$pid" && continue
+    case "$nd" in
+      *.gz) ;;
+      *)
+        if ! gzip -f "$nd"; then FINALIZE_LAST_PENDING="$dir"; continue; fi
+        nd="$nd.gz" ;;
+    esac
     local files=("$(basename "$nd")")
     for f in "mysql_global_variables_time_series_${suffix}.json" \
              "mysql_checks_time_series_${suffix}.json" \
@@ -2813,7 +2905,7 @@ _package_dead_ts_samples() {
     elif [ -f "$dir/mysql_innodb_engine_time_series_${suffix}.json" ]; then
       files+=("mysql_innodb_engine_time_series_${suffix}.json")
     fi
-    if write_manifest_json "$dir/manifest.json" "timeseries" 2>/dev/null && [ -f "$dir/manifest.json" ]; then
+    if _recover_ts_manifest "$dir" "$suffix" 2>/dev/null && [ -s "$dir/manifest.json" ]; then
       files+=("manifest.json")
     else
       rm -f "$dir/manifest.json"
@@ -2986,6 +3078,12 @@ _finalize_one_source() {
   [ -d "$dir" ] || return 0
 
   local had_work=0
+  local HOSTNAME_S="$HOSTNAME_S" HOSTNAME_FILE="$HOSTNAME_FILE" REDACT="$REDACT"
+  if [ "$dir" != "${OUTPUT_DIR:-}" ]; then
+    state_init "$dir" || return 1
+    HOSTNAME_S=""; HOSTNAME_FILE="${STATE_HOST_USED:-${dir##*/}}"
+    REDACT="${STATE_REDACT:-0}"
+  fi
   local emit_summary="${EMIT_FINALIZE_SUMMARY:-1}"
   FINALIZE_LAST_PENDING=""
   FINALIZE_LAST_SHIP=()
@@ -3016,7 +3114,10 @@ _finalize_one_source() {
   fi
 
   _package_dead_ts_samples "$dir" && had_work=1
-
+  if [ -n "$FINALIZE_LAST_PENDING" ]; then
+    [ "$emit_summary" != 1 ] || _print_not_finished "$dir"
+    return 0
+  fi
   local session_bundle="" sb_rc=0
   session_bundle="$(bundle_session_artifacts "$dir")" || sb_rc=$?
   [ -n "$session_bundle" ] && had_work=1
@@ -3043,7 +3144,12 @@ _finalize_one_source() {
 
   local final_bundle
   final_bundle="$(merge_session_and_ts_bundles "$session_bundle" "$ts_bundle" "$dir")"
-  [ -n "$final_bundle" ] && had_work=1
+  if [ -n "$final_bundle" ]; then
+    had_work=1
+    if [ -n "$session_bundle" ] && [ -n "$ts_bundle" ]; then
+      state_init "$dir" && state_set "last_bundle=$final_bundle" || echo 'Could not save merged bundle path.' >&2
+    fi
+  fi
 
   if [ -n "$final_bundle" ] && [ -f "$final_bundle" ]; then
     FINALIZE_LAST_SHIP+=("$final_bundle")
@@ -3102,36 +3208,43 @@ _note_unfinished_pair() {
     "$C_YELLOW" "$C_RESET" "$dir" >&2
 }
 
+_sample_summary() {
+  case "$2" in
+    *.gz) tar -xzOf "$1" "$2" | gzip -cd ;;
+    *)    tar -xzOf "$1" "$2" ;;
+  esac | LC_ALL=C awk '
+    match($0, /"uptime":[0-9]+/) {
+      u=substr($0,RSTART+9,RLENGTH-9)+0
+      if (n==0) first=u
+      if (n && u<last) restarted=1
+      last=u; n++; next
+    }
+    {bad++}
+    END {printf "%d %d %d %d\n",n,bad,first,(restarted ? first : last)}'
+}
+
 _print_bundle_summary() {
-  local b="$1" list items="" nd samples first last span=""
+  local b="$1" list items="" nd samples first last bad stats span=""
   [ -f "$b" ] || return 0
   list="$(tar -tzf "$b" 2>/dev/null)" || return 0
-  if printf '%s\n' "$list" | grep -q '^snap2/'; then
+  if grep -q '^snap2/' <<< "$list"; then
     items="paired snapshot ✓"
-  elif printf '%s\n' "$list" | grep -Eq '^mysql_global_status_[^/]*\.json$'; then
+  elif grep -Eq '^mysql_global_status_[^/]*\.json$' <<< "$list"; then
     items="one-time snapshot ✓"
   else
     items="one-time snapshot ✗"
   fi
-  if printf '%s\n' "$list" | grep -q 'mysql_security_'; then items="$items · security audit ✓"; else items="$items · security audit ✗"; fi
-  if printf '%s\n' "$list" | grep -q 'mysql_schema_'; then items="$items · schema audit ✓"; else items="$items · schema audit ✗"; fi
+  if grep -q 'mysql_security_' <<< "$list"; then items="$items · security audit ✓"; else items="$items · security audit ✗"; fi
+  if grep -q 'mysql_schema_' <<< "$list"; then items="$items · schema audit ✓"; else items="$items · schema audit ✗"; fi
   nd="$(printf '%s\n' "$list" | { grep -E 'time_series.*\.ndjson(\.gz)?$' || true; } | head -1)"
   if [ -n "$nd" ]; then
-    local raw
-    case "$nd" in
-      *.gz) raw="$(tar -xzOf "$b" "$nd" 2>/dev/null | gzip -cd 2>/dev/null || true)" ;;
-      *)    raw="$(tar -xzOf "$b" "$nd" 2>/dev/null || true)" ;;
-    esac
-    samples="$(printf '%s\n' "$raw" | grep -c '"ts"' || true)"
-    first="$(printf '%s\n' "$raw" | head -1 | sed -n 's/.*"uptime":\([0-9]*\).*/\1/p')"
-    last="$(printf '%s\n' "$raw" | { grep '"ts"' || true; } | tail -1 | sed -n 's/.*"uptime":\([0-9]*\).*/\1/p')"
-    if [ -n "$first" ] && [ -n "$last" ] && [ "$last" -gt "$first" ]; then
-      span=" over $(_fmt_seconds_short $((last - first)))"
-    fi
-    if [ "${samples:-0}" -gt 0 ] 2>/dev/null; then
-      items="$items · time series ✓ ${samples} samples${span}"
+    if stats=$(_sample_summary "$b" "$nd" 2>/dev/null); then
+      read -r samples bad first last <<< "$stats"
+      [ "$last" -le "$first" ] || span=" over $(_fmt_seconds_short $((last - first)))"
+      items="$items · time series: $samples samples$span"
+      [ "$bad" -eq 0 ] || items="$items, errors: $bad"
     else
-      items="$items · time series ✓"
+      items="$items · unreadable time series"
     fi
   else
     items="$items · time series ✗"
@@ -3150,39 +3263,35 @@ _finalize_multi_source() {
   local n="${#subs[@]}"
 
   {
-    printf '\n%s┏%s┓%s\n' "$C_YELLOW" "$RULE" "$C_RESET"
-    printf '%s┃%s  %sFinish and bundle%s — %d sources detected\n' \
-      "$C_YELLOW" "$C_RESET" "$C_BOLD" "$C_RESET" "$n"
-    printf '%s┃%s\n' "$C_YELLOW" "$C_RESET"
+    _panel_open "$C_YELLOW"
+    _panel_row "$C_YELLOW" '  %sFinish and bundle%s — %d sources detected' "$C_BOLD" "$C_RESET" "$n"
+    _panel_row "$C_YELLOW" ''
     local i=1 d name state_sec state_one pid_path samp_state
     for d in "${subs[@]}"; do
       name="$(basename "$d")"
       state_sec="?"; state_one="?"
       [ -f "$d/.collector_state.json" ] && {
-        state_sec=$(grep -E '"security_completed_at"' "$d/.collector_state.json" 2>/dev/null \
-                    | grep -q "null" && echo "○" || echo "●")
-        state_one=$(grep -E '"one_time_completed_at"' "$d/.collector_state.json" 2>/dev/null \
-                    | grep -q "null" && echo "○" || echo "●")
+        state_sec=$(grep -q "null" < <(grep -E '"security_completed_at"' "$d/.collector_state.json" 2>/dev/null) && echo "○" || echo "●")
+        state_one=$(grep -q "null" < <(grep -E '"one_time_completed_at"' "$d/.collector_state.json" 2>/dev/null) && echo "○" || echo "●")
       }
       samp_state="—"
       for pid_path in "$d"/mysql_collector_time_series_*.pid; do
         [ -f "$pid_path" ] || continue
         local pid_val
         pid_val=$(cat "$pid_path" 2>/dev/null || true)
-        if [ -n "$pid_val" ] && kill -0 "$pid_val" 2>/dev/null; then
+        if [ -n "$pid_val" ] && collector_pid "$pid_val"; then
           samp_state="${C_GREEN}sampler running${C_RESET}"
         fi
       done
-      printf '%s┃%s  [%d] %s%s%s   perf %s · sec %s · %s\n' \
-        "$C_YELLOW" "$C_RESET" "$i" "$C_BOLD" "$name" "$C_RESET" "$state_one" "$state_sec" "$samp_state"
+      _panel_row "$C_YELLOW" '  [%d] %s%s%s   perf %s · sec %s · %s' "$i" "$C_BOLD" "$name" "$C_RESET" "$state_one" "$state_sec" "$samp_state"
       i=$((i + 1))
     done
-    printf '%s┃%s\n' "$C_YELLOW" "$C_RESET"
-    printf '%s┃%s  Pick which to stop:\n' "$C_YELLOW" "$C_RESET"
-    printf '%s┃%s    a single number (e.g. 1) — that source only\n' "$C_YELLOW" "$C_RESET"
-    printf '%s┃%s    %sa%s — stop all sources at once\n' "$C_YELLOW" "$C_RESET" "$C_BOLD" "$C_RESET"
-    printf '%s┃%s    %sc%s — cancel\n' "$C_YELLOW" "$C_RESET" "$C_BOLD" "$C_RESET"
-    printf '%s┗%s┛%s\n' "$C_YELLOW" "$RULE" "$C_RESET"
+    _panel_row "$C_YELLOW" ''
+    _panel_row "$C_YELLOW" '  Pick which to stop:'
+    _panel_row "$C_YELLOW" '    a single number (e.g. 1) — that source only'
+    _panel_row "$C_YELLOW" '    %sa%s — stop all sources at once' "$C_BOLD" "$C_RESET"
+    _panel_row "$C_YELLOW" '    %sc%s — cancel' "$C_BOLD" "$C_RESET"
+    _panel_close "$C_YELLOW"
   } >&2
 
   local pick
@@ -3198,7 +3307,7 @@ _finalize_multi_source() {
       chosen=("${subs[@]}")
       ;;
     *)
-      if printf '%s' "$pick" | grep -Eq '^[0-9]+$' \
+      if grep -Eq '^[0-9]+$' <<< "$pick" \
          && [ "$pick" -ge 1 ] && [ "$pick" -le "$n" ]; then
         chosen=("${subs[$((10#$pick - 1))]}")
       else
@@ -3247,13 +3356,13 @@ merge_session_and_ts_bundles() {
     rm -rf "$tmp" "$tmp_ts"
     return 0
   fi
-  if [ -f "$tmp_ts/manifest.json" ]; then
-    mv -f "$tmp_ts/manifest.json" "$tmp/manifest_timeseries.json"
+  if [ ! -s "$tmp_ts/manifest.json" ] || ! mv -f "$tmp_ts/manifest.json" "$tmp/manifest_timeseries.json"; then
+    rm -rf "$tmp" "$tmp_ts"; return 0
   fi
   local tf
   for tf in "$tmp_ts"/*; do
     [ -f "$tf" ] || continue
-    mv -f "$tf" "$tmp/"
+    if ! mv -f "$tf" "$tmp/"; then rm -rf "$tmp" "$tmp_ts"; return 0; fi
   done
   rm -rf "$tmp_ts"
 
@@ -3285,21 +3394,8 @@ bundle_session_artifacts() {
   local dir="$1"
   [ -d "$dir" ] || return 0
 
-  local -a precheck=()
+  _has_session_json "$dir" || return 0
   local f
-  for f in "$dir"/mysql_global_status_*.json \
-           "$dir"/mysql_global_variables_*.json \
-           "$dir"/mysql_checks_*.json \
-           "$dir"/mysql_security_*.json \
-           "$dir"/mysql_schema_*.json \
-           "$dir"/mysql_top_queries_*.json \
-           "$dir"/mysql_innodb_engine_*.json; do
-    [ -f "$f" ] || continue
-    case "${f##*/}" in *time_series*) continue ;; esac
-    precheck+=("$f")
-  done
-  [ "${#precheck[@]}" -gt 0 ] || return 0
-
   state_init "$dir" 2>/dev/null || true
   local _session_id _host_tag
   _session_id="$(state_get session_id)"
@@ -3334,23 +3430,9 @@ bundle_session_artifacts() {
     return 3
   fi
 
-  local -a files=()
+  local -a files=(manifest.json)
   local base
-  for f in "$dir"/mysql_global_status_*.json \
-           "$dir"/mysql_global_variables_*.json \
-           "$dir"/mysql_checks_*.json \
-           "$dir"/mysql_schema_*.json \
-           "$dir"/mysql_security_*.json \
-           "$dir"/mysql_top_queries_*.json \
-           "$dir"/mysql_innodb_engine_*.json \
-           "$dir"/manifest.json; do
-    [ -f "$f" ] || continue
-    case "${f##*/}" in *time_series*) continue ;; esac
-    base="$(basename "$f")"
-    files+=("$base")
-  done
-
-  [ "${#files[@]}" -gt 0 ] || return 0
+  while IFS= read -r base; do files+=("$base"); done < <(_session_json_names "$dir")
 
   local bundle="$dir/mysql_collector_${_host_tag}_${_session_id}.tar.gz"
 
@@ -3360,8 +3442,9 @@ bundle_session_artifacts() {
       "$C_RED" "$C_RESET" "$dir" >&2
     return 3
   fi
-  if [ -f "$bundle" ]; then
-    tar -xzf "$bundle" -C "$stage" 2>/dev/null || true
+  if [ -f "$bundle" ] && ! tar -xzf "$bundle" -C "$stage"; then
+    echo 'Cannot read existing bundle. Keeping both the archive and the new files.' >&2
+    rm -rf "$stage"; return 3
   fi
   local -a copied=()
   local _kind _old
@@ -3396,10 +3479,8 @@ bundle_session_artifacts() {
 
   if _tar_atomic "$bundle" "$stage" "${staged[@]}"; then
     rm -rf "$stage"
-    for base in ${copied[@]+"${copied[@]}"}; do
-      rm -f "$dir/$base"
-    done
-    state_set "last_bundle=$bundle"
+    for base in ${copied[@]+"${copied[@]}"}; do rm -f "$dir/$base"; done
+    state_set "last_bundle=$bundle" || echo "Cannot save last_bundle: $bundle" >&2
     if [ "${#copied[@]}" -lt "${#files[@]}" ]; then
       printf '\n  %s✗ some files could not be added to the bundle%s — kept loose in %s\n\n' \
         "$C_RED" "$C_RESET" "$dir" >&2
@@ -3440,16 +3521,26 @@ ts_finalize() {
   TS_FINALIZED=1
   TS_STOP=1
 
+  local rc=0
   if [ "${TS_SETUP_FAILED:-0}" = 1 ]; then
     rm -f "$TS_NDJSON_PATH"
-    _ts_release
-    return 0
+    rc=1
+  else
+    _ts_package || rc=$?
   fi
+  if [ "$rc" -ne 0 ] && { [ -f "$TS_NDJSON_PATH" ] || [ -f "$TS_NDJSON_PATH.gz" ]; }; then
+    TS_STATEFILE=""
+  fi
+  _ts_release
+  return "$rc"
+}
 
-  if [ -n "$TS_NDJSON_PATH" ] && [ -f "$TS_NDJSON_PATH" ]; then
-    gzip -f "$TS_NDJSON_PATH" 2>/dev/null || true
-    TS_FILES_FOR_TAR+=("$(basename "$TS_NDJSON_PATH").gz")
+_ts_package() {
+  if [ ! -f "$TS_NDJSON_PATH" ] || ! gzip -f "$TS_NDJSON_PATH"; then
+    echo 'Cannot compress samples. The loose files are retained.' >&2
+    return 1
   fi
+  TS_FILES_FOR_TAR+=("${TS_NDJSON_PATH##*/}.gz")
 
   if [ -n "$TS_OUTPUT_DIR" ] && [ -n "$TS_TIMESTAMP" ]; then
     local _top_path="$TS_OUTPUT_DIR/mysql_top_queries_time_series_${TS_HOST_TAG:-mysql}_${TS_TIMESTAMP}.json"
@@ -3470,49 +3561,33 @@ ts_finalize() {
     done < <(_loose_audit_files "$TS_OUTPUT_DIR")
   fi
 
-  local ts_manifest_failed=0
-  if [ -n "$TS_OUTPUT_DIR" ]; then
-    if write_manifest_json "$TS_OUTPUT_DIR/manifest.json" "timeseries" 2>/dev/null \
-       && [ -f "$TS_OUTPUT_DIR/manifest.json" ]; then
-      TS_FILES_FOR_TAR+=("manifest.json")
-    else
-      rm -f "$TS_OUTPUT_DIR/manifest.json"
-      ts_manifest_failed=1
-    fi
+  local bundle="$TS_OUTPUT_DIR/mysql_collector_time_series_${TS_HOST_TAG:-mysql}_${TS_TIMESTAMP}.tar.gz"
+  if ! write_manifest_json "$TS_OUTPUT_DIR/manifest.json" timeseries || [ ! -s "$TS_OUTPUT_DIR/manifest.json" ]; then
+    echo 'Cannot write manifest.json. The loose files are retained.' >&2
+    return 1
   fi
-
-  if [ "$ts_manifest_failed" = 1 ]; then
-    printf '\n  %s✗ manifest.json could not be written%s — bundle not written, loose files kept for the next run\n\n' \
-      "$C_RED" "$C_RESET" >&2
-  elif [ -n "$TS_OUTPUT_DIR" ] && [ -n "$TS_TIMESTAMP" ] && [ "${#TS_FILES_FOR_TAR[@]}" -gt 0 ]; then
-    local bundle="$TS_OUTPUT_DIR/mysql_collector_time_series_${TS_HOST_TAG:-mysql}_${TS_TIMESTAMP}.tar.gz"
-    if _tar_atomic "$bundle" "$TS_OUTPUT_DIR" "${TS_FILES_FOR_TAR[@]}"; then
-      local f
-      for f in "${TS_FILES_FOR_TAR[@]}"; do
-        rm -f "$TS_OUTPUT_DIR/$f"
-      done
-      local size
-      size="$(file_size_human "$bundle")"
-      state_init "$TS_OUTPUT_DIR"
-      state_set \
-        "ts_completed_at=$(now_iso)" \
-        "last_bundle=$bundle"
-      {
-        printf '\n  %s✓ Bundle created%s\n' "$C_GREEN" "$C_RESET"
-        printf '    %s%s%s   %s(%s)%s\n\n' "$C_BOLD" "$bundle" "$C_RESET" "$C_DIM" "${size:-?}" "$C_RESET"
-      } >&2
-    else
-      printf '\n  %s✗ bundle creation failed%s — loose files kept for the next run\n\n' \
-        "$C_RED" "$C_RESET" >&2
-    fi
+  TS_FILES_FOR_TAR+=("manifest.json")
+  if ! _tar_atomic "$bundle" "$TS_OUTPUT_DIR" "${TS_FILES_FOR_TAR[@]}"; then
+    echo 'Time-series bundle creation failed. The loose files are retained.' >&2
+    return 1
   fi
-
-  _ts_release
+  local f
+  for f in "${TS_FILES_FOR_TAR[@]}"; do rm -f "$TS_OUTPUT_DIR/$f"; done
+  state_init "$TS_OUTPUT_DIR" && state_set "ts_completed_at=$(now_iso)" "last_bundle=$bundle" || {
+    echo "Bundle saved at $bundle, but its state could not be updated." >&2
+    return 1
+  }
+  printf '\n  %s✓ Bundle created%s\n    %s (%s)\n\n' \
+    "$C_GREEN" "$C_RESET" "$bundle" "$(file_size_human "$bundle")" >&2
 }
 
 _ts_release() {
   release_pidfile "$TS_PIDFILE"
-  [ -n "$TS_STATEFILE" ] && [ -f "$TS_STATEFILE" ] && rm -f "$TS_STATEFILE"
+  [ -z "$TS_STATEFILE" ] || rm -f "$TS_STATEFILE"
+  _cleanup_child_cred
+}
+
+_cleanup_child_cred() {
   if [ "$CLEANUP_SELF_CRED" = "1" ] && [ -n "${CONN_DEFAULTS_FILE:-}" ]; then
     local cnf_dir
     cnf_dir="$(dirname "$CONN_DEFAULTS_FILE")"
@@ -3530,12 +3605,12 @@ ts_handle_signal() {
 }
 
 now_iso() {
-  if [ -n "${EPOCHREALTIME:-}" ]; then
-    local s="${EPOCHREALTIME%.*}"
-    local us="${EPOCHREALTIME#*.}"
-    us="${us:0:3}"
-    date -u -r "$s" "+%Y-%m-%dT%H:%M:%S.${us}Z" 2>/dev/null || \
-      date -u "+%Y-%m-%dT%H:%M:%S.000Z"
+  local stamp="${EPOCHREALTIME:-}" s us
+  if [[ "$stamp" =~ ^[0-9]+\.[0-9]+$ ]]; then
+    s="${stamp%.*}"; us="${stamp#*.}"
+    date -u -d "@$s" "+%Y-%m-%dT%H:%M:%S.${us:0:3}Z" 2>/dev/null \
+      || date -u -r "$s" "+%Y-%m-%dT%H:%M:%S.${us:0:3}Z" 2>/dev/null \
+      || date -u "+%Y-%m-%dT%H:%M:%S.000Z"
   else
     date -u "+%Y-%m-%dT%H:%M:%S.000Z"
   fi
@@ -3547,8 +3622,8 @@ _fmt_local_ts() {
   local base="${s%.*}"
   base="${base%Z}"
   local epoch=""
-  epoch=$(date -d "${base}Z" "+%s" 2>/dev/null)
-  [ -z "$epoch" ] && epoch=$(date -j -u -f "%Y-%m-%dT%H:%M:%S" "$base" "+%s" 2>/dev/null)
+  epoch=$(date -d "${base}Z" "+%s" 2>/dev/null) || true
+  [ -z "$epoch" ] && epoch=$(date -j -u -f "%Y-%m-%dT%H:%M:%S" "$base" "+%s" 2>/dev/null) || true
   if [ -n "$epoch" ]; then
     date -r "$epoch" "+%Y-%m-%d %H:%M:%S" 2>/dev/null \
       || date -d "@$epoch" "+%Y-%m-%d %H:%M:%S" 2>/dev/null \
@@ -3563,81 +3638,44 @@ _iso_elapsed_sec() {
   if [ -z "$s" ]; then echo 0; return 0; fi
   base="${s%.*}"
   base="${base%Z}"
-  epoch=$(date -d "${base}Z" "+%s" 2>/dev/null)
-  [ -z "$epoch" ] && epoch=$(date -j -u -f "%Y-%m-%dT%H:%M:%S" "$base" "+%s" 2>/dev/null)
+  epoch=$(date -d "${base}Z" "+%s" 2>/dev/null) || true
+  [ -z "$epoch" ] && epoch=$(date -j -u -f "%Y-%m-%dT%H:%M:%S" "$base" "+%s" 2>/dev/null) || true
   case "$epoch" in
     ''|*[!0-9]*) echo 0; return 0 ;;
   esac
   echo $(( $(date +%s) - epoch ))
 }
 
-_fetch_innodb_snapshot() {
-  local runner="$1"
-  local out rc
-  _build_mysql_arg_array
-  _MYSQL_ARGS+=("--connect-timeout=5" "-A" "-s" "-N" "--raw"
-                "-e" "SELECT $INNODB_SNAPSHOT_SQL;")
-  out=$($runner mysql ${_MYSQL_ARGS[@]+"${_MYSQL_ARGS[@]}"} 2>/dev/null); rc=$?
-  if [ "$rc" -ne 0 ] || [ -z "$out" ]; then
-    printf 'null'
-  else
-    printf '%s' "$out"
-  fi
+_sample_error() {
+  printf '{"ts":"%s","error":"%s"}\n' "$2" "$3" >> "$1" || return 2
+  return 1
 }
 
 TS_LAST_UPTIME=0
 SAMPLE_QUERY_TIMEOUT_SEC=10
 write_ndjson_sample() {
-  local file="$1"
-  local ts
-  ts="$(now_iso)"
-
-  local runner=""
-  if command -v gtimeout >/dev/null 2>&1; then runner="gtimeout $SAMPLE_QUERY_TIMEOUT_SEC"
-  elif command -v timeout >/dev/null 2>&1; then runner="timeout $SAMPLE_QUERY_TIMEOUT_SEC"
-  fi
-
-  local status_json rc
-  _build_mysql_arg_array
-  _MYSQL_ARGS+=("--connect-timeout=5" "-A" "-s" "-N" "--raw"
-                "-e" "SHOW GLOBAL STATUS")
-  local raw
-  raw=$($runner mysql ${_MYSQL_ARGS[@]+"${_MYSQL_ARGS[@]}"} 2>&1); rc=$?
-  if [ "$rc" -eq 0 ]; then
-    status_json=$(printf '%s\n' "$raw" | show_status_to_json 1)
-  else
-    status_json="$raw"
-  fi
+  local file="$1" ts status_json innodb_json uptime restart=false rc=0 msg
+  local sample_deadline=$((SECONDS + SAMPLE_QUERY_TIMEOUT_SEC))
+  local uptime_re='"Uptime"[[:space:]]*:[[:space:]]*"?([0-9]+)"?[[:space:]]*[,}]'
+  ts=$(now_iso)
+  status_json=$(_status_json 1 2>/dev/null) || rc=$?
   if [ "$rc" -ne 0 ]; then
-    local err
-    err="$(printf '%s' "$status_json" | head -1)"
-    if [ "$rc" -eq 124 ]; then err="sample timed out after ${SAMPLE_QUERY_TIMEOUT_SEC}s"; fi
-    err="${err//\"/\\\"}"
-    printf '{"ts":"%s","error":"%s"}\n' "$ts" "$err" >> "$file"
-    return 1
+    msg="status collection failed (exit $rc)"
+    [ "$rc" != 124 ] || msg="sample timed out after ${SAMPLE_QUERY_TIMEOUT_SEC}s"
+    _sample_error "$file" "$ts" "$msg"; return $?
   fi
-
-  if [ -z "$status_json" ]; then
-    printf '{"ts":"%s","error":"empty status result"}\n' "$ts" >> "$file"
-    return 1
+  if [[ "$status_json" == *$'\n'* || ! "$status_json" =~ $uptime_re ]]; then
+    _sample_error "$file" "$ts" "empty status or invalid Uptime"; return $?
   fi
+  uptime="${BASH_REMATCH[1]}"
+  uptime="${uptime#"${uptime%%[!0]*}"}"; uptime="${uptime:-0}"
+  if [ "$TS_LAST_UPTIME" -gt 0 ] && [ "$uptime" -lt "$TS_LAST_UPTIME" ]; then restart=true; fi
 
-  local uptime restart_detected
-  uptime=$(printf '%s' "$status_json" | sed -n 's/.*"Uptime"[[:space:]]*:[[:space:]]*"\{0,1\}\([0-9][0-9]*\).*/\1/p' | head -1)
-  uptime="${uptime:-0}"
-
-  restart_detected="false"
-  if [ "$TS_LAST_UPTIME" -gt 0 ] && [ "$uptime" -lt "$TS_LAST_UPTIME" ]; then
-    restart_detected="true"
-  fi
-  TS_LAST_UPTIME="$uptime"
-
-  local innodb_json
-  innodb_json=$(_fetch_innodb_snapshot "$runner")
-
+  innodb_json=$(mysql_query "SELECT $INNODB_SNAPSHOT_SQL;" 2>/dev/null) || innodb_json=null
+  [[ "$innodb_json" == \{*\} && "$innodb_json" != *$'\n'* ]] || innodb_json=null
   printf '{"ts":"%s","uptime":%s,"restart_detected":%s,"status":%s,"innodb":%s}\n' \
-    "$ts" "$uptime" "$restart_detected" "$status_json" "$innodb_json" >> "$file"
-
+    "$ts" "$uptime" "$restart" "$status_json" "$innodb_json" >> "$file" || return 2
+  TS_LAST_UPTIME="$uptime"
   _capture_innodb_events "${TS_OUTPUT_DIR:-}" >/dev/null 2>&1 || true
 }
 
@@ -3647,6 +3685,9 @@ run_timeseries_mode() {
   duration_sec=$(parse_duration "${DURATION_RAW:-}") || return 1
 
   if [ -n "${MC_SAMPLE_QUERY_TIMEOUT_SEC:-}" ]; then
+    [[ "$MC_SAMPLE_QUERY_TIMEOUT_SEC" =~ ^[1-9][0-9]{0,5}$ ]] || {
+      echo 'Invalid MC_SAMPLE_QUERY_TIMEOUT_SEC' >&2; return 1
+    }
     SAMPLE_QUERY_TIMEOUT_SEC="$MC_SAMPLE_QUERY_TIMEOUT_SEC"
   else
     SAMPLE_QUERY_TIMEOUT_SEC=$((interval_sec - 2))
@@ -3663,13 +3704,16 @@ run_timeseries_mode() {
   TS_NDJSON_PATH="$TS_OUTPUT_DIR/mysql_global_status_time_series_${TS_HOST_TAG}_${TS_TIMESTAMP}.ndjson"
   TS_PIDFILE="$TS_OUTPUT_DIR/mysql_collector_time_series_${TS_HOST_TAG}_${TS_TIMESTAMP}.pid"
   TS_STATEFILE="$TS_OUTPUT_DIR/mysql_collector_time_series_${TS_HOST_TAG}_${TS_TIMESTAMP}.state"
-
+  if [ -e "$TS_NDJSON_PATH" ] || [ -e "$TS_NDJSON_PATH.gz" ] || [ -e "${TS_PIDFILE%.pid}.tar.gz" ]; then
+    echo 'Time-series timestamp already used. Retry in a second.' >&2
+    return 1
+  fi
   acquire_pidfile "$TS_PIDFILE" || return 1
-  rm -f "$TS_OUTPUT_DIR/.mc_abort"
-  write_state_file "$TS_STATEFILE"
-
-  trap 'ts_finalize' EXIT
+  TS_SETUP_FAILED=1
+  trap 'ts_finalize || true' EXIT
   trap 'ts_handle_signal' INT TERM HUP
+  rm -f "$TS_OUTPUT_DIR/.mc_abort" || return 1
+  write_state_file "$TS_STATEFILE" || return 1
 
   printf '  %s[setup 1/2]%s collecting global variables...\n' "$C_DIM" "$C_RESET" >&2
   write_global_variables_json "$f_vars" || { rm -f "$f_vars"; TS_SETUP_FAILED=1; return 1; }
@@ -3678,7 +3722,8 @@ run_timeseries_mode() {
 
   TS_FILES_FOR_TAR=("$(basename "$f_vars")" "$(basename "$f_checks")")
 
-  : > "$TS_NDJSON_PATH"
+  : > "$TS_NDJSON_PATH" || return 1
+  TS_SETUP_FAILED=0
   local started_at end_at next_at consecutive_failures=0
   started_at=$(date +%s)
   if [ "$duration_sec" -gt 0 ]; then
@@ -3715,6 +3760,11 @@ run_timeseries_mode() {
           "$C_DIM" "$C_RESET" "$samples_taken" "$C_DIM" "$TS_LAST_UPTIME" "$C_RESET" >&2
       fi
     else
+      local sample_rc=$?
+      if [ "$sample_rc" -eq 2 ]; then
+        echo 'Cannot append a sample. Check available space and permissions.' >&2
+        return 1
+      fi
       consecutive_failures=$((consecutive_failures + 1))
       printf '  %s!%s sample %d failed (%d/%d consecutive errors)\n' \
         "$C_YELLOW" "$C_RESET" "$((samples_taken + 1))" "$consecutive_failures" "$SAMPLE_FAIL_LIMIT" >&2
@@ -3725,44 +3775,41 @@ run_timeseries_mode() {
     fi
     local sample_took=$((SECONDS - sample_started_at))
 
-    local now
+    local now missed wake sleeper
     now=$(date +%s)
     if [ "$now" -ge "$next_at" ]; then
-      local missed=0
-      while [ "$now" -ge "$next_at" ]; do
-        next_at=$((next_at + interval_sec))
-        missed=$((missed + 1))
-      done
-      missed=$((missed - 1))
-      if [ "$missed" -gt 0 ]; then
-        slots_skipped=$((slots_skipped + missed))
-        printf '  %s!%s sample took %ds (>%ds interval) — skipping %d slot%s to avoid pile-up\n' \
-          "$C_YELLOW" "$C_RESET" "$sample_took" "$interval_sec" \
-          "$missed" "$([ $missed -eq 1 ] && echo '' || echo 's')" >&2
-      fi
+      missed=$(( (now - next_at) / interval_sec + 1 ))
+      next_at=$((next_at + missed * interval_sec))
+      slots_skipped=$((slots_skipped + missed))
+      printf '  Sample took %ds. Skipping %d slot(s).\n' "$sample_took" "$missed" >&2
     fi
-
-    local sleep_for
-    sleep_for=$((next_at - now))
-    while [ "$sleep_for" -gt 0 ] && [ "$TS_STOP" -eq 0 ]; do
-      local chunk=1
-      [ "$sleep_for" -lt 1 ] && chunk="$sleep_for"
-      sleep "$chunk" || true
+    wake=$next_at
+    if [ "$end_at" -gt 0 ] && [ "$end_at" -lt "$wake" ]; then wake=$end_at; fi
+    while [ "$wake" -gt "$now" ] && [ "$TS_STOP" -eq 0 ]; do
+      sleep "$((wake - now))" &
+      sleeper=$!
+      if ! wait "$sleeper"; then
+        kill "$sleeper" 2>/dev/null || true
+        wait "$sleeper" 2>/dev/null || true
+      fi
       now=$(date +%s)
-      sleep_for=$((next_at - now))
     done
   done
   if [ "$slots_skipped" -gt 0 ]; then
-    printf '  %s!%s %d sampling slot%s were skipped (MariaDB slower than the %ds interval)\n' \
-      "$C_YELLOW" "$C_RESET" "$slots_skipped" \
-      "$([ $slots_skipped -eq 1 ] && echo '' || echo 's')" "$interval_sec" >&2
+    printf '  %s!%s Skipped sampling slots: %d (interval %ds)\n' \
+      "$C_YELLOW" "$C_RESET" "$slots_skipped" "$interval_sec" >&2
   fi
 
-  printf '\n  %s✓ %d samples collected%s\n' "$C_GREEN" "$samples_taken" "$C_RESET" >&2
+  printf '\n  Successful samples: %d\n' "$samples_taken" >&2
 
-  ts_finalize
+  local rc=0
+  ts_finalize || rc=$?
   trap - EXIT INT TERM HUP
-  return 0
+  if [ "$samples_taken" -eq 0 ]; then
+    printf '  No successful samples collected.\n' >&2
+    return 1
+  fi
+  return "$rc"
 }
 
 CRED_DIR=""
@@ -3801,6 +3848,8 @@ sweep_stale_pair_auth() {
     p="$(cat "$pp" 2>/dev/null || true)"
     if [ -n "$p" ] && collector_pid "$p"; then return 0; fi
   done
+  p="$(sed -n 's/^ *"one_time_pair_pid": *\([0-9][0-9]*\).*/\1/p' "$(state_path "$d")" 2>/dev/null | head -1)"
+  if [ -n "$p" ] && collector_pid "$p"; then return 0; fi
   [ -n "$(find "$d/auth.cnf" -mmin +2 2>/dev/null)" ] || return 0
   rm -f "$d/auth.cnf" 2>/dev/null || true
   return 0
@@ -3820,6 +3869,7 @@ kill_sampler_hard() {
 
 _stop_sampler() {
   local pid="$1" i=0 max=120
+  collector_pid "$pid" || return 0
   [ "${MC_SAMPLE_QUERY_TIMEOUT_SEC:-0}" -gt "$max" ] 2>/dev/null && max="$MC_SAMPLE_QUERY_TIMEOUT_SEC"
   max=$((max + 15))
   collector_pid "$pid" && kill -TERM "$pid" 2>/dev/null || true
@@ -3835,13 +3885,13 @@ _stop_sampler() {
 }
 
 _tar_atomic() {
-  local bundle="$1" dir="$2"
+  local bundle="$1" dir="$2" tmp
   shift 2
-  if COPYFILE_DISABLE=1 tar -czf "$bundle.tmp" -C "$dir" "$@" 2>/dev/null \
-     && [ -f "$bundle.tmp" ] && mv -f "$bundle.tmp" "$bundle"; then
+  tmp=$(mktemp "$bundle.tmp.XXXXXX") || return 1
+  if COPYFILE_DISABLE=1 tar -czf "$tmp" -C "$dir" "$@" && [ -s "$tmp" ] && mv -f "$tmp" "$bundle"; then
     return 0
   fi
-  rm -f "$bundle.tmp" 2>/dev/null || true
+  rm -f "$tmp"
   return 1
 }
 
@@ -3863,29 +3913,56 @@ print_banner() {
 print_welcome() {
   [ -t 2 ] && printf '\033[H\033[2J' >&2
   {
-    printf '\n%s┏%s┓%s\n' "$C_CYAN" "$RULE" "$C_RESET"
-    printf '%s┃%s\n' "$C_CYAN" "$C_RESET"
-    printf '%s┃%s      %sMariaDB Health Check Collector%s\n' "$C_CYAN" "$C_RESET" "$C_BOLD" "$C_RESET"
-    printf '%s┃%s\n' "$C_CYAN" "$C_RESET"
-    printf '%s┃%s  A self-contained audit tool for %sMariaDB 10.6+%s.\n' \
-      "$C_CYAN" "$C_RESET" "$C_BOLD" "$C_RESET"
-    printf '%s┃%s  Connects to a server (local socket, TCP, or DBaaS) and\n' "$C_CYAN" "$C_RESET"
-    printf '%s┃%s  produces a bundle ready for DBA review, containing:\n' "$C_CYAN" "$C_RESET"
-    printf '%s┃%s\n' "$C_CYAN" "$C_RESET"
-    printf '%s┃%s    %s•%s  one-time health checks (status, variables, InnoDB engine status)\n' "$C_CYAN" "$C_RESET" "$C_GREEN" "$C_RESET"
-    printf '%s┃%s    %s•%s  time-series sampling (global status over a window — trends, spikes)\n' "$C_CYAN" "$C_RESET" "$C_GREEN" "$C_RESET"
-    printf '%s┃%s    %s•%s  security audit (users, grants, plugins, SSL, risky globals)\n' "$C_CYAN" "$C_RESET" "$C_GREEN" "$C_RESET"
-    printf '%s┃%s    %s•%s  schema audit (table sizes, indexes, fragmentation, top query digests)\n' "$C_CYAN" "$C_RESET" "$C_GREEN" "$C_RESET"
-    printf '%s┃%s\n' "$C_CYAN" "$C_RESET"
-    printf '%s┃%s  %sNext step%s: provide connection details for the server.\n' "$C_CYAN" "$C_RESET" "$C_DIM" "$C_RESET"
-    printf '%s┃%s  No data is sent anywhere — output stays on this machine.\n' "$C_CYAN" "$C_RESET"
-    printf '%s┃%s\n' "$C_CYAN" "$C_RESET"
-    printf '%s┗%s┛%s\n' "$C_CYAN" "$RULE" "$C_RESET"
+    _panel_open "$C_CYAN"
+    _panel_row "$C_CYAN" ''
+    _panel_row "$C_CYAN" '      %sMariaDB Health Check Collector%s' "$C_BOLD" "$C_RESET"
+    _panel_row "$C_CYAN" ''
+    _panel_row "$C_CYAN" '  A self-contained audit tool for %sMariaDB 10.6+%s.' "$C_BOLD" "$C_RESET"
+    _panel_row "$C_CYAN" '  Connects to a server (local socket, TCP, or DBaaS) and'
+    _panel_row "$C_CYAN" '  produces a bundle ready for DBA review, containing:'
+    _panel_row "$C_CYAN" ''
+    _panel_row "$C_CYAN" '    %s•%s  one-time health checks (status, variables, InnoDB engine status)' "$C_GREEN" "$C_RESET"
+    _panel_row "$C_CYAN" '    %s•%s  time-series sampling (global status over a window — trends, spikes)' "$C_GREEN" "$C_RESET"
+    _panel_row "$C_CYAN" '    %s•%s  security audit (users, grants, plugins, SSL, risky globals)' "$C_GREEN" "$C_RESET"
+    _panel_row "$C_CYAN" '    %s•%s  schema audit (table sizes, indexes, fragmentation, top query digests)' "$C_GREEN" "$C_RESET"
+    _panel_row "$C_CYAN" ''
+    _panel_row "$C_CYAN" '  %sNext step%s: provide connection details for the server.' "$C_DIM" "$C_RESET"
+    _panel_row "$C_CYAN" '  No data is sent anywhere — output stays on this machine.'
+    _panel_row "$C_CYAN" ''
+    _panel_close "$C_CYAN"
   } >&2
   if [ -t 0 ]; then
     printf '\n  %s[Press Enter to begin...]%s ' "$C_DIM" "$C_RESET" >&2
     read -r _ || true
   fi
+}
+
+_make_profile() {
+  local host="$1" port="$2" socket="$3" user="$4" password="$5" ssl_mode="$6" ssl_ca="$7"
+  local dir file key value
+  dir=$(mktemp -d -t mysql_collector_cred.XXXXXX) || return 1
+  file="$dir/.my.cnf"
+  if ! (umask 077
+    printf '%s\n' "$$" > "$dir/owner.pid" || exit 1
+    {
+      printf '[client]\n' || exit 1
+      for key in host port socket user password ssl_mode ssl_ca; do
+        value="${!key}"
+        [ -n "$value" ] || continue
+        if [ "$key" = ssl_mode ]; then ssl_client_opts "$value" || exit 1; continue; fi
+        case "$value" in *$'\n'*|*$'\r'*) exit 1 ;; esac
+        printf '%s=%s\n' "${key//_/-}" "$(cnf_quote "$value")" || exit 1
+      done
+    } > "$file"
+  ); then
+    rm -rf "$dir"; return 1
+  fi
+  _clear_connection
+  CRED_DIR="$dir"; CONN_DEFAULTS_FILE="$file"
+  CONN_HOST="$host"; CONN_PORT="$port"; CONN_SOCKET="$socket"; CONN_USER="$user"
+  CONN_SSL_MODE="$ssl_mode"; CONN_SSL_CA="$ssl_ca"
+  trap cleanup_credentials EXIT
+  set_cred_signal_traps
 }
 
 connection_wizard() {
@@ -3898,60 +3975,33 @@ connection_wizard() {
 
   printf '  %sHost or endpoint%s  ·  local: 127.0.0.1   DBaaS: full endpoint (e.g. *.rds.amazonaws.com)\n' \
     "$C_DIM" "$C_RESET" >&2
-  read -r -p "  Host        [${default_host}]: " host
+  read -r -p "  Host        [${default_host}]: " host || return 1
   host="${host:-$default_host}"
 
-  read -r -p "  Port        [3306]: " port
+  read -r -p "  Port        [3306]: " port || return 1
   port="${port:-3306}"
 
-  read -r -p "  Socket      (blank for TCP): " socket
-
+  read -r -p "  Socket      (blank for TCP): " socket || return 1
+  if [ -z "$socket" ]; then port=$(_validate_port "$port") || return 1; fi
   local default_user="${USER:-root}"
-  read -r -p "  User        [$default_user]: " user
+  read -r -p "  User        [$default_user]: " user || return 1
   user="${user:-$default_user}"
 
-  read -r -s -p "  Password:   " password
+  IFS= read -r -s -p "  Password:   " password || return 1
   echo "" >&2
 
-  read -r -p "  SSL mode    [PREFERRED]: " ssl_mode
+  read -r -p "  SSL mode    [PREFERRED]: " ssl_mode || return 1
   ssl_mode="${ssl_mode:-PREFERRED}"
 
   case "$ssl_mode" in
     VERIFY_CA | VERIFY_IDENTITY)
-      read -r -p "  SSL CA path [/etc/ssl/cert.pem]: " ssl_ca
+      read -r -p "  SSL CA path [/etc/ssl/cert.pem]: " ssl_ca || return 1
       ssl_ca="${ssl_ca:-/etc/ssl/cert.pem}"
       ;;
   esac
 
-  CRED_DIR=$(mktemp -d -t mysql_collector_cred.XXXXXX) || return 1
-  chmod 700 "$CRED_DIR"
-  echo "$$" > "$CRED_DIR/owner.pid"
-  trap cleanup_credentials EXIT
-  set_cred_signal_traps
-
-  local cnf="$CRED_DIR/.my.cnf"
-  touch "$cnf"
-  chmod 600 "$cnf"
-
-  {
-    printf '[client]\n'
-    if [ -n "$socket" ]; then
-      printf 'socket=%s\n' "$socket"
-    else
-      printf 'host=%s\n' "$host"
-      printf 'port=%s\n' "$port"
-    fi
-    printf 'user=%s\n' "$user"
-    [ -n "$password" ] && printf 'password=%s\n' "$(cnf_quote "$password")"
-    [ -n "$ssl_mode" ]  && ssl_client_opts "$ssl_mode"
-    [ -n "$ssl_ca" ]    && printf 'ssl-ca=%s\n' "$ssl_ca"
-  } > "$cnf"
-
-  CONN_DEFAULTS_FILE="$cnf"
-  CONN_HOST=""; CONN_PORT=""; CONN_SOCKET=""; CONN_USER=""
-  CONN_SSL_MODE="$ssl_mode"; CONN_SSL_CA=""; CONN_LOGIN_PATH=""
-
-  return 0
+  if [ -n "$socket" ]; then host=""; port=""; fi
+  _make_profile "$host" "$port" "$socket" "$user" "$password" "$ssl_mode" "$ssl_ca"
 }
 
 write_state_file() {
@@ -3986,6 +4036,7 @@ write_state_file() {
     printf 'interval_sec=%s\n' "${interval_sec:-}"
     printf 'duration_sec=%s\n' "${duration_sec:-}"
     printf 'redact=%s\n' "${REDACT:-0}"
+    printf 'server_host=%s\n' "${HOSTNAME_S:-}"
   } > "$path"
 }
 
@@ -3993,7 +4044,7 @@ load_state_file() {
   local path="$1"
   ST_HOST=""; ST_PORT=""; ST_USER=""; ST_SSL_MODE=""; ST_SSL_CA=""; ST_SOCKET=""
   ST_OUTPUT_DIR=""; ST_PID=""; ST_STARTED_AT=""; ST_NDJSON=""
-  ST_INTERVAL_SEC=""; ST_DURATION_SEC=""; ST_REDACT=""
+  ST_INTERVAL_SEC=""; ST_DURATION_SEC=""; ST_REDACT=""; ST_SERVER_HOST=""
   [ -f "$path" ] || return 1
   local key val
   while IFS='=' read -r key val; do
@@ -4010,7 +4061,8 @@ load_state_file() {
       ndjson)       ST_NDJSON="$val" ;;
       interval_sec) ST_INTERVAL_SEC="$val" ;;
       duration_sec) ST_DURATION_SEC="$val" ;;
-      redact)       ST_REDACT="$val" ;;
+      redact) ST_REDACT="$val" ;;
+      server_host) ST_SERVER_HOST="$val" ;;
     esac
   done < "$path"
 }
@@ -4040,7 +4092,7 @@ find_state_for_pid() {
   for sf in ./mysql_collector_*.state ./*/mysql_collector_*.state; do
     [ -f "$sf" ] || continue
     load_state_file "$sf"
-    if [ "$ST_PID" = "$want" ] && kill -0 "$ST_PID" 2>/dev/null; then
+    if [ "$ST_PID" = "$want" ] && collector_pid "$ST_PID"; then
       echo "$sf"
       return 0
     fi
@@ -4055,7 +4107,7 @@ find_pair_dir_for_pid() {
   for p in ./mysql_collector_pair_*.pid ./*/mysql_collector_pair_*.pid; do
     [ -f "$p" ] || continue
     pid_val=$(cat "$p" 2>/dev/null || true)
-    if [ "$pid_val" = "$want" ] && kill -0 "$pid_val" 2>/dev/null; then
+    if [ "$pid_val" = "$want" ] && collector_pid "$pid_val"; then
       local d
       d=$(cd "$(dirname "$p")" && pwd) || continue
       echo "$d"
@@ -4087,14 +4139,14 @@ offer_attach_to_previous() {
     fi
 
     {
-      printf '\n%s┏%s┓%s\n' "$C_YELLOW" "$RULE" "$C_RESET"
-      printf '%s┃%s  %s⚠ A previous collector is still running here.%s\n' "$C_YELLOW" "$C_RESET" "$C_BOLD" "$C_RESET"
-      printf '%s┃%s\n' "$C_YELLOW" "$C_RESET"
-      printf '%s┃%s  %sTarget    %s  %s@%s:%s\n' "$C_YELLOW" "$C_RESET" "$C_DIM" "$C_RESET" "$ST_USER" "$ST_HOST" "$ST_PORT"
-      printf '%s┃%s  %sStarted   %s  %s\n' "$C_YELLOW" "$C_RESET" "$C_DIM" "$C_RESET" "$ST_STARTED_AT"
-      printf '%s┃%s  %sPid       %s  %s\n' "$C_YELLOW" "$C_RESET" "$C_DIM" "$C_RESET" "$ST_PID"
-      printf '%s┃%s  %sOutput dir%s  %s\n' "$C_YELLOW" "$C_RESET" "$C_DIM" "$C_RESET" "$ST_OUTPUT_DIR"
-      printf '%s┃%s  %sSamples   %s  %s\n' "$C_YELLOW" "$C_RESET" "$C_DIM" "$C_RESET" "$sample_count"
+      _panel_open "$C_YELLOW"
+      _panel_row "$C_YELLOW" '  %s⚠ A previous collector is still running here.%s' "$C_BOLD" "$C_RESET"
+      _panel_row "$C_YELLOW" ''
+      _panel_row "$C_YELLOW" '  %sTarget    %s  %s@%s:%s' "$C_DIM" "$C_RESET" "$ST_USER" "$ST_HOST" "$ST_PORT"
+      _panel_row "$C_YELLOW" '  %sStarted   %s  %s' "$C_DIM" "$C_RESET" "$ST_STARTED_AT"
+      _panel_row "$C_YELLOW" '  %sPid       %s  %s' "$C_DIM" "$C_RESET" "$ST_PID"
+      _panel_row "$C_YELLOW" '  %sOutput dir%s  %s' "$C_DIM" "$C_RESET" "$ST_OUTPUT_DIR"
+      _panel_row "$C_YELLOW" '  %sSamples   %s  %s' "$C_DIM" "$C_RESET" "$sample_count"
       printf '%s┗%s┛%s\n\n' "$C_YELLOW" "$RULE" "$C_RESET"
 
       printf '  %s[s]%s  show status only and exit\n' "$C_CYAN" "$C_RESET"
@@ -4169,32 +4221,10 @@ attach_using_state() {
   fi
 
   local password
-  read -r -s -p "  Password for $ST_USER: " password
+  IFS= read -r -s -p "  Password for $ST_USER: " password || return 1
   echo "" >&2
 
-  CRED_DIR=$(mktemp -d -t mysql_collector_cred.XXXXXX) || return 1
-  chmod 700 "$CRED_DIR"
-  echo "$$" > "$CRED_DIR/owner.pid"
-  trap cleanup_credentials EXIT
-  set_cred_signal_traps
-
-  local cnf="$CRED_DIR/.my.cnf"
-  touch "$cnf"
-  chmod 600 "$cnf"
-  {
-    echo "[client]"
-    [ -n "${ST_SOCKET:-}" ] && echo "socket=$ST_SOCKET"
-    [ -n "$ST_HOST" ] && echo "host=$ST_HOST"
-    [ -n "$ST_PORT" ] && echo "port=$ST_PORT"
-    [ -n "$ST_USER" ] && echo "user=$ST_USER"
-    [ -n "$password" ] && echo "password=$(cnf_quote "$password")"
-    [ -n "$ST_SSL_MODE" ] && ssl_client_opts "$ST_SSL_MODE"
-    [ -n "$ST_SSL_CA" ]   && echo "ssl-ca=$ST_SSL_CA"
-  } > "$cnf"
-
-  CONN_DEFAULTS_FILE="$cnf"
-  CONN_HOST=""; CONN_PORT=""; CONN_SOCKET=""; CONN_USER=""
-  CONN_SSL_MODE="$ST_SSL_MODE"; CONN_SSL_CA=""; CONN_LOGIN_PATH=""
+  _make_profile "$ST_HOST" "$ST_PORT" "$ST_SOCKET" "$ST_USER" "$password" "$ST_SSL_MODE" "$ST_SSL_CA" || return 1
   OUTPUT_DIR="${ST_OUTPUT_DIR:-$PWD}"
 
   if [ -n "${ST_OUTPUT_DIR:-}" ]; then
@@ -4291,7 +4321,7 @@ scan_output_dir() {
   for f in "$dir"/mysql_collector_*.pid; do
     [ -f "$f" ] || continue
     pid=$(cat "$f" 2>/dev/null || true)
-    if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
+    if [ -n "$pid" ] && collector_pid "$pid"; then
       ACTIVE_PIDFILE="$f"
       ACTIVE_PID="$pid"
       ACTIVE_RUN_STARTED=$(format_filename_ts "$f")
@@ -4319,7 +4349,7 @@ scan_output_dir() {
   for tsf in "$dir"/mysql_collector_time_series_*.pid; do
     [ -f "$tsf" ] || continue
     tspid=$(cat "$tsf" 2>/dev/null || true)
-    if [ -n "$tspid" ] && kill -0 "$tspid" 2>/dev/null; then
+    if [ -n "$tspid" ] && collector_pid "$tspid"; then
       TS_SAMPLER_PID="$tspid"
       tsstub="${tsf##*mysql_collector_time_series_}"; tsstub="${tsstub%.pid}"
       local nd="$dir/mysql_global_status_time_series_${tsstub}.ndjson"
@@ -4352,7 +4382,7 @@ prompt_output_dir() {
   else
     case "$raw" in
       "~")   OUTPUT_ROOT="$HOME" ;;
-      "~/"*) OUTPUT_ROOT="$HOME/${raw#~/}" ;;
+      "~/"*) OUTPUT_ROOT="$HOME/${raw#"~/"}" ;;
       *)     OUTPUT_ROOT="$raw" ;;
     esac
   fi
@@ -4383,9 +4413,16 @@ _invalidate_sources_cache() {
   return 0
 }
 
-_dir_mtime() {
-  stat -f %m "$1" 2>/dev/null || stat -c %Y "$1" 2>/dev/null || printf ''
+_file_stat() {
+  local value
+  if ! value=$(stat -c "$1" "$3" 2>/dev/null); then
+    value=$(stat -f "$2" "$3" 2>/dev/null) || return 1
+  fi
+  [[ "$value" =~ ^[0-9]+$ ]] || return 1
+  printf '%s' "$value"
 }
+_dir_mtime() { _file_stat %Y %m "$1" || true; }
+_file_bytes() { _file_stat %s %z "$1" || echo 0; }
 
 _enumerate_workspace_sources() {
   local script_dir
@@ -4440,7 +4477,16 @@ enumerate_known_sources() {
   } | awk '!seen[$0]++'
 }
 
-# shellcheck disable=SC2034
+_load_saved_target() {
+  local dir="$1"
+  [ -f "$dir/.collector_state.json" ] && state_init "$dir" || return 1
+  ST_HOST="$STATE_CONN_HOST"; ST_PORT="$STATE_CONN_PORT"; ST_USER="$STATE_CONN_USER"
+  ST_SOCKET="$STATE_CONN_SOCKET"; ST_SSL_MODE="$STATE_CONN_SSL_MODE"
+  ST_SSL_CA="$STATE_CONN_SSL_CA"; ST_REDACT="$STATE_REDACT"
+  ST_OUTPUT_DIR="$dir"; ST_PID=""; ST_STARTED_AT=""; ST_NDJSON=""
+  [ -n "$ST_USER" ] && { [ -n "$ST_HOST" ] || [ -n "$ST_SOCKET" ]; }
+}
+
 _apply_source_switch() {
   local target_dir="$1"
   if [ "$target_dir" = "${OUTPUT_DIR:-}" ]; then
@@ -4448,20 +4494,7 @@ _apply_source_switch() {
     return 0
   fi
 
-  STATE_CONN_HOST=""; STATE_CONN_PORT=""; STATE_CONN_USER=""; STATE_CONN_SOCKET=""
-  STATE_CONN_SSL_MODE=""; STATE_CONN_SSL_CA=""; STATE_REDACT=""
-  STATE_FILE=""
-  state_init "$target_dir" 2>/dev/null || true
-  ST_HOST=$(state_get conn_host)
-  ST_PORT=$(state_get conn_port)
-  ST_USER=$(state_get conn_user)
-  ST_SOCKET=$(state_get conn_socket)
-  ST_SSL_MODE=$(state_get conn_ssl_mode)
-  ST_SSL_CA=$(state_get conn_ssl_ca)
-  ST_REDACT=$(state_get redact)
-  ST_OUTPUT_DIR="$target_dir"
-  ST_PID=""; ST_STARTED_AT=""; ST_NDJSON=""
-  if { [ -z "$ST_HOST" ] && [ -z "$ST_SOCKET" ]; } || [ -z "$ST_USER" ]; then
+  if ! _load_saved_target "$target_dir"; then
     STATE_FILE=""
     state_init "${OUTPUT_DIR:-$PWD}" 2>/dev/null || true
     printf '  %s(%s has no saved connection — use [n] to connect to it with the wizard)%s\n' \
@@ -4474,7 +4507,7 @@ _apply_source_switch() {
   CRED_DIR=""
   CONN_SSL_CERT=""; CONN_SSL_KEY=""
   ATTACH_FROM_JSON=1
-  if ! attach_using_state || ! { run_capability_probe && require_tls_check; }; then
+  if ! attach_using_state || ! run_capability_probe || ! require_tls_check || ! preflight_check; then
     _restore_target
     REDACT="$_o_redact"
     [ -n "${OUTPUT_DIR:-}" ] || state_init "$PWD" 2>/dev/null || true
@@ -4516,33 +4549,36 @@ count_sources() {
   echo "$found_idx $total"
 }
 
+_session_dirs() {
+  local d
+  {
+    printf '%s\n' "${OUTPUT_DIR:-}" "$MENU_SOURCE_DIRS"
+    if [ -d "${OUTPUT_ROOT:-}" ]; then
+      for d in "$OUTPUT_ROOT"/*/; do
+        [ ! -f "$d.collector_state.json" ] || printf '%s\n' "${d%/}"
+      done
+    fi
+  } | awk 'NF && !seen[$0]++'
+}
+
 _any_finalize_work() {
-  local d dirs=""
-  if [ -d "${OUTPUT_ROOT:-}" ]; then
-    for d in "$OUTPUT_ROOT"/*/; do [ -d "$d" ] && dirs="${dirs}${d%/}"$'\n'; done
-  fi
-  dirs="${dirs}${OUTPUT_DIR:-}"$'\n'"${MENU_SOURCE_DIRS:-}"
+  local d
   while IFS= read -r d; do
-    [ -n "$d" ] && [ -d "$d" ] || continue
     _source_has_finalize_work "$d" && return 0
-  done <<< "$dirs"
+  done < <(_session_dirs)
   return 1
 }
 
 any_source_has_live_sampler() {
-  local d pf pid dirs=""
-  if [ -d "${OUTPUT_ROOT:-}" ]; then
-    for d in "$OUTPUT_ROOT"/*/; do [ -d "$d" ] && dirs="${dirs}${d%/}"$'\n'; done
-  fi
-  dirs="${dirs}${MENU_SOURCE_DIRS:-}"
+  local d pf pid
   while IFS= read -r d; do
     [ -n "$d" ] && [ -d "$d" ] || continue
     for pf in "$d"/mysql_collector_time_series_*.pid "$d"/mysql_collector_pair_*.pid; do
       [ -f "$pf" ] || continue
       pid="$(cat "$pf" 2>/dev/null | tr -d '[:space:]')"
-      [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null && return 0
+      [ -n "$pid" ] && collector_pid "$pid" && return 0
     done
-  done <<< "$dirs"
+  done < <(_session_dirs)
   return 1
 }
 
@@ -4555,18 +4591,31 @@ _remember_source_dir() {
   esac
 }
 
+_check_output_target() (
+  [ -f "$1/.collector_state.json" ] || return 0
+  STATE_FILE="$1/.collector_state.json"
+  _state_load || exit 1
+  if [ -n "$STATE_CONN_SOCKET" ] || [ -n "$CONN_SOCKET" ]; then
+    if [ -z "$STATE_CONN_SOCKET$STATE_CONN_HOST" ]; then exit 0; fi
+    [ "$STATE_CONN_SOCKET" != "$CONN_SOCKET" ] || exit 0
+  else
+    [ -n "$STATE_CONN_HOST" ] && [ -n "$CONN_HOST" ] || exit 0
+    if [ "$STATE_CONN_HOST" = "$CONN_HOST" ] && [ "${STATE_CONN_PORT:-3306}" = "${CONN_PORT:-3306}" ]; then exit 0; fi
+  fi
+  printf 'Saved endpoint differs in %s. Choose a separate --output-dir for each instance.\n' "$1" >&2
+  exit 1
+)
+
 apply_source_subdir() {
   local root="${OUTPUT_ROOT:-${OUTPUT_DIR:-$PWD}}"
   local host="${HOSTNAME_FILE:-mysql}"
-  OUTPUT_ROOT="$(cd "$root" 2>/dev/null && pwd || echo "$root")"
+  local created=0
+  [ -d "$root" ] || created=1
+  mkdir -p "$root/$host" || return 1
+  OUTPUT_ROOT="$(cd "$root" && pwd)" || return 1
   OUTPUT_DIR="$OUTPUT_ROOT/$host"
-  local _root_new=0
-  [ -d "$OUTPUT_ROOT" ] || _root_new=1
-  mkdir -p "$OUTPUT_DIR" 2>/dev/null || {
-    printf '  %s✗%s cannot create source subdir %s\n' "$C_RED" "$C_RESET" "$OUTPUT_DIR" >&2
-    return 1
-  }
-  [ "$_root_new" = 1 ] && SESSION_CREATED_ROOTS="${SESSION_CREATED_ROOTS}$(cd "$OUTPUT_ROOT" && pwd)"$'\n'
+  [ "$created" = 0 ] || SESSION_CREATED_ROOTS+="$OUTPUT_ROOT"$'\n'
+  _check_output_target "$OUTPUT_DIR" || return 1
   _invalidate_sources_cache
   _remember_source_dir "$OUTPUT_DIR"
   sweep_stale_pair_auth "$OUTPUT_DIR"
@@ -4769,19 +4818,16 @@ render_menu_header() {
   fi
 
   {
-    printf '\n%s┏%s┓%s\n' "$C_CYAN" "$RULE" "$C_RESET"
-    printf '%s┃%s  %sMariaDB Metrics Collector%s  %s(2026 build)%s\n' \
-      "$C_CYAN" "$C_RESET" "$C_BOLD" "$C_RESET" "$C_DIM" "$C_RESET"
-    printf '%s┃%s\n' "$C_CYAN" "$C_RESET"
-    printf '%s┃%s  %sServer    %s  %s  (MariaDB %s%b)%b\n' \
-      "$C_CYAN" "$C_RESET" "$C_DIM" "$C_RESET" "$conn_disp" "$ver_disp" "$aurora_tag" "$src_info"
-    printf '%s┃%s  %sOutput    %s  %s\n' \
-      "$C_CYAN" "$C_RESET" "$C_DIM" "$C_RESET" "$out_disp"
+    _panel_open "$C_CYAN"
+    _panel_row "$C_CYAN" '  %sMariaDB Metrics Collector%s  %s(2026 build)%s' "$C_BOLD" "$C_RESET" "$C_DIM" "$C_RESET"
+    _panel_row "$C_CYAN" ''
+    _panel_row "$C_CYAN" '  %sServer    %s  %s  (MariaDB %s%b)%b' "$C_DIM" "$C_RESET" "$conn_disp" "$ver_disp" "$aurora_tag" "$src_info"
+    _panel_row "$C_CYAN" '  %sOutput    %s  %s' "$C_DIM" "$C_RESET" "$out_disp"
     if [ -n "$sessions_line" ]; then
-      printf '%s┃%s  %sSessions  %s  %s\n' "$C_CYAN" "$C_RESET" "$C_DIM" "$C_RESET" "$sessions_line"
+      _panel_row "$C_CYAN" '  %sSessions  %s  %s' "$C_DIM" "$C_RESET" "$sessions_line"
     fi
     if [ -n "${MENU_READY_BUNDLE:-}" ] && [ -f "$MENU_READY_BUNDLE" ]; then
-      printf '%s┃%s  %sBundle    %s  %s✓ ready%s %s  %s(%s)%s\n' "$C_CYAN" "$C_RESET" "$C_DIM" "$C_RESET" \
+      _panel_row "$C_CYAN" '  %sBundle    %s  %s✓ ready%s %s  %s(%s)%s' "$C_DIM" "$C_RESET" \
         "$C_GREEN" "$C_RESET" "${MENU_READY_BUNDLE##*/}" "$C_DIM" "$(file_size_human "$MENU_READY_BUNDLE")" "$C_RESET"
     fi
     if [ -n "$ACTIVE_PID" ] && [ "${ACTIVE_RUN_KIND:-}" = "pair" ]; then
@@ -4793,13 +4839,11 @@ render_menu_header() {
       fi
       [ -n "$_p_dur" ] && _p_remaining=$(( _p_dur - _p_elapsed ))
       [ "$_p_remaining" -lt 0 ] && _p_remaining=0
-      printf '%s┃%s\n' "$C_CYAN" "$C_RESET"
-      printf '%s┃%s  %s◐ Paired check waiting for snap 2%s   pid %s · snap 1 %s ago · snap 2 in %s\n' \
-        "$C_CYAN" "$C_RESET" "$C_GREEN" "$C_RESET" \
+      _panel_row "$C_CYAN" ''
+      _panel_row "$C_CYAN" '  %s◐ Paired check waiting for snap 2%s   pid %s · snap 1 %s ago · snap 2 in %s' "$C_GREEN" "$C_RESET" \
         "$ACTIVE_PID" "$(_fmt_seconds_short "$_p_elapsed")" \
         "$(_fmt_seconds_short "$_p_remaining")"
-      printf '%s┃%s    %s[q] leaves it running · [2] takes snap 2 early · [6] takes snap 2 and builds the bundle%s\n' \
-        "$C_CYAN" "$C_RESET" "$C_DIM" "$C_RESET"
+      _panel_row "$C_CYAN" '    %s[q] leaves it running · [2] takes snap 2 early · [6] takes snap 2 and builds the bundle%s' "$C_DIM" "$C_RESET"
       _render_audit_reminder "before snap 2"
     elif [ -n "$ACTIVE_PID" ]; then
       local samples_disp="0"
@@ -4819,15 +4863,13 @@ render_menu_header() {
       fi
       local first_disp=""
       [ "$samples_disp" = "0" ] && [ -n "$iv_h" ] && first_disp=" (first within ${iv_h})"
-      printf '%s┃%s\n' "$C_CYAN" "$C_RESET"
-      printf '%s┃%s  %s● Sampler running%s   pid %s · %s samples%s · started %s\n' \
-        "$C_CYAN" "$C_RESET" "$C_GREEN" "$C_RESET" \
+      _panel_row "$C_CYAN" ''
+      _panel_row "$C_CYAN" '  %s● Sampler running%s   pid %s · %s samples%s · started %s' "$C_GREEN" "$C_RESET" \
         "$ACTIVE_PID" "$samples_disp" "$first_disp" "${ACTIVE_RUN_STARTED:-?}"
-      printf '%s┃%s    %s%s[q] leaves it running, [6] stops it and builds the bundle%s\n' \
-        "$C_CYAN" "$C_RESET" "$C_DIM" "${cadence_disp:+$cadence_disp · }" "$C_RESET"
+      _panel_row "$C_CYAN" '    %s%s[q] leaves it running, [6] stops it and builds the bundle%s' "$C_DIM" "${cadence_disp:+$cadence_disp · }" "$C_RESET"
       _render_audit_reminder "before the window ends"
     fi
-    printf '%s┗%s┛%s\n' "$C_CYAN" "$RULE" "$C_RESET"
+    _panel_close "$C_CYAN"
   } >&2
 }
 
@@ -4877,7 +4919,7 @@ _render_audit_reminder() {
     what="[3] Audits: schema doesn't run on its own — run it $when."
   fi
   [ -n "$what" ] || return 0
-  printf '%s┃%s    %s%s%s\n' "$C_CYAN" "$C_RESET" "$C_YELLOW" "$what" "$C_RESET"
+  _panel_row "$C_CYAN" '    %s%s%s' "$C_YELLOW" "$what" "$C_RESET"
 }
 
 print_menu() {
@@ -5213,8 +5255,7 @@ _delete_prior_bundles_for_kind() {
         *time_series*) continue ;;
       esac
       local _extra
-      _extra="$(tar -tzf "$f" 2>/dev/null \
-                | grep -m1 -E 'time_series|mysql_security_|mysql_schema_|mysql_top_queries_|^snap1/' || true)"
+      _extra="$(grep -m1 -E 'time_series|mysql_security_|mysql_schema_|mysql_top_queries_|^snap1/' < <(tar -tzf "$f" 2>/dev/null) || true)"
       if [ -n "$_extra" ]; then
         printf '  %s→ keeping %s (session bundle — also holds time-series/audit data)%s\n' \
           "$C_DIM" "$(basename "$f")" "$C_RESET" >&2
@@ -5237,10 +5278,10 @@ _delete_prior_bundles_for_kind() {
 _bundle_extra_contents() {
   local list out=""
   list="$(tar -tzf "$1" 2>/dev/null)" || return 0
-  printf '%s\n' "$list" | grep -q '^snap1/' && out="${out}paired check, "
-  printf '%s\n' "$list" | grep -q 'time_series' && out="${out}time series, "
-  printf '%s\n' "$list" | grep -q 'mysql_security_' && out="${out}security audit, "
-  printf '%s\n' "$list" | grep -Eq 'mysql_schema_|mysql_top_queries_' && out="${out}schema audit, "
+  grep -q '^snap1/' <<< "$list" && out="${out}paired check, "
+  grep -q 'time_series' <<< "$list" && out="${out}time series, "
+  grep -q 'mysql_security_' <<< "$list" && out="${out}security audit, "
+  grep -Eq 'mysql_schema_|mysql_top_queries_' <<< "$list" && out="${out}schema audit, "
   out="${out%, }"
   printf '%s' "$out" | sed 's/\(.*\), /\1 and /'
 }
@@ -5333,10 +5374,10 @@ show_server_info() {
     endpoint_disp="(unknown)"
   fi
   local uptime_s="" ro="" cipher="" tlsver="" role="" rs src lag
-  uptime_s=$(mysql_query "SHOW GLOBAL STATUS LIKE 'Uptime'" 2>/dev/null | awk '{print $2}')
-  ro=$(mysql_query "SELECT @@global.read_only" 2>/dev/null)
-  cipher=$(mysql_query "SHOW SESSION STATUS LIKE 'Ssl_cipher'" 2>/dev/null | awk '{print $2}')
-  tlsver=$(mysql_query "SHOW SESSION STATUS LIKE 'Ssl_version'" 2>/dev/null | awk '{print $2}')
+  uptime_s=$(mysql_query "SHOW GLOBAL STATUS LIKE 'Uptime'" 2>/dev/null | awk '{print $2}') || uptime_s=""
+  ro=$(mysql_query "SELECT @@global.read_only" 2>/dev/null) || ro=""
+  cipher=$(mysql_query "SHOW SESSION STATUS LIKE 'Ssl_cipher'" 2>/dev/null | awk '{print $2}') || cipher=""
+  tlsver=$(mysql_query "SHOW SESSION STATUS LIKE 'Ssl_version'" 2>/dev/null | awk '{print $2}') || tlsver=""
   case "$ro" in 1|ON) ro="ON" ;; 0|OFF) ro="OFF" ;; *) ro="?" ;; esac
   if rs=$(mysql_query "SHOW REPLICA STATUS\\G" 2>/dev/null); then
     src=$(printf '%s\n' "$rs" | sed -nE 's/^ *(Source|Master)_Host: *//p' | head -1)
@@ -5345,7 +5386,7 @@ show_server_info() {
       role="replica of $src · lag ${lag:-?}${lag:+s}"
       [ "$lag" = "NULL" ] && role="replica of $src · replication stopped"
     else
-      role="primary"
+      role="no replica channel reported"
     fi
   fi
   local tls_disp
@@ -5375,20 +5416,8 @@ show_server_info() {
 }
 
 _parse_pair_duration() {
-  local input="$1" num suffix
-  if [[ "$input" =~ ^([0-9]+)([smhd]?)$ ]]; then
-    num="${BASH_REMATCH[1]}"
-    num="${num#"${num%%[!0]*}"}"; num="${num:-0}"
-    suffix="${BASH_REMATCH[2]}"
-  else
-    return 1
-  fi
-  case "$suffix" in
-    "" | s) ;;
-    m) num=$((num * 60)) ;;
-    h) num=$((num * 3600)) ;;
-    d) num=$((num * 86400)) ;;
-  esac
+  local num
+  num=$(_time_seconds "$1" pair) || return 1
   local min_sec="${MC_PAIR_MIN_DURATION_SEC:-3600}"
   if [ "$num" -lt "$min_sec" ] || [ "$num" -gt 604800 ]; then
     return 1
@@ -5398,30 +5427,25 @@ _parse_pair_duration() {
 
 prompt_oneshot_mode_choice() {
   {
-    printf '\n%s┏%s┓%s\n' "$C_CYAN" "$RULE" "$C_RESET"
-    printf '%s┃%s  %sOne-time health check — pick a mode%s\n' \
-      "$C_CYAN" "$C_RESET" "$C_BOLD" "$C_RESET"
-    printf '%s┃%s\n' "$C_CYAN" "$C_RESET"
+    _panel_open "$C_CYAN"
+    _panel_row "$C_CYAN" '  %sOne-time health check — pick a mode%s' "$C_BOLD" "$C_RESET"
+    _panel_row "$C_CYAN" ''
     if [ -n "${RERUN_NOTE:-}" ]; then
       local _rl
       while IFS= read -r _rl; do
-        printf '%s┃%s  %s%s%s\n' "$C_CYAN" "$C_RESET" "$C_YELLOW" "$_rl" "$C_RESET"
+        _panel_row "$C_CYAN" '  %s%s%s' "$C_YELLOW" "$_rl" "$C_RESET"
       done < <(printf '↻ %s\n' "$RERUN_NOTE" | fold -s -w 64 | sed '2,$s/^/  /')
-      printf '%s┃%s\n' "$C_CYAN" "$C_RESET"
+      _panel_row "$C_CYAN" ''
     fi
-    printf '%s┃%s    [a]  single snapshot now\n' "$C_CYAN" "$C_RESET"
-    printf '%s┃%s         %scounters averaged over server uptime — quick, ready immediately%s\n' \
-      "$C_CYAN" "$C_RESET" "$C_DIM" "$C_RESET"
-    printf '%s┃%s\n' "$C_CYAN" "$C_RESET"
-    printf '%s┃%s    [b]  paired snapshot (capture now + again after ~24h)%s — default%s\n' \
-      "$C_CYAN" "$C_RESET" "$C_BOLD" "$C_RESET"
-    printf '%s┃%s         %scounters scoped to the 24h delta — far more accurate on%s\n' \
-      "$C_CYAN" "$C_RESET" "$C_DIM" "$C_RESET"
-    printf '%s┃%s         %slong-uptime hosts. Quit anytime; re-attach later to finish.%s\n' \
-      "$C_CYAN" "$C_RESET" "$C_DIM" "$C_RESET"
-    printf '%s┃%s\n' "$C_CYAN" "$C_RESET"
-    printf '%s┃%s    [c]  cancel — back to main menu\n' "$C_CYAN" "$C_RESET"
-    printf '%s┗%s┛%s\n' "$C_CYAN" "$RULE" "$C_RESET"
+    _panel_row "$C_CYAN" '    [a]  single snapshot now'
+    _panel_row "$C_CYAN" '         %scounters averaged over server uptime — quick, ready immediately%s' "$C_DIM" "$C_RESET"
+    _panel_row "$C_CYAN" ''
+    _panel_row "$C_CYAN" '    [b]  paired snapshot (capture now + again after ~24h)%s — default%s' "$C_BOLD" "$C_RESET"
+    _panel_row "$C_CYAN" '         %scounters scoped to the 24h delta — far more accurate on%s' "$C_DIM" "$C_RESET"
+    _panel_row "$C_CYAN" '         %slong-uptime hosts. Quit anytime; re-attach later to finish.%s' "$C_DIM" "$C_RESET"
+    _panel_row "$C_CYAN" ''
+    _panel_row "$C_CYAN" '    [c]  cancel — back to main menu'
+    _panel_close "$C_CYAN"
   } >&2
   local ans
   read -r -p "  Choice [b]: " ans
@@ -5438,22 +5462,21 @@ prompt_pair_duration() {
   local min_label="1h"
   [ "$min_sec" -lt 3600 ] && min_label="${min_sec}s"
   {
-    printf '\n%s┏%s┓%s\n' "$C_CYAN" "$RULE" "$C_RESET"
-    printf '%s┃%s  %sPaired one-time check — wait between snaps%s\n' \
-      "$C_CYAN" "$C_RESET" "$C_BOLD" "$C_RESET"
-    printf '%s┃%s\n' "$C_CYAN" "$C_RESET"
-    printf '%s┃%s  Snap 1 is taken NOW. A background process wakes up after\n' "$C_CYAN" "$C_RESET"
-    printf '%s┃%s  the chosen wait to take snap 2 and finalize the bundle.\n' "$C_CYAN" "$C_RESET"
-    printf '%s┃%s\n' "$C_CYAN" "$C_RESET"
-    printf '%s┃%s  Quit anytime — the background process keeps running.\n' "$C_CYAN" "$C_RESET"
-    printf '%s┃%s  Re-attach to take snap 2 early via [2] or to finalize via [6].\n' "$C_CYAN" "$C_RESET"
-    printf '%s┃%s\n' "$C_CYAN" "$C_RESET"
-    printf '%s┃%s  Wait between snaps  (default 24h · range %s – 7d)\n' "$C_CYAN" "$C_RESET" "$min_label"
-    printf '%s┃%s\n' "$C_CYAN" "$C_RESET"
-    printf '%s┃%s    [N]      type a number with unit (e.g. 6h, 12h, 2d)\n' "$C_CYAN" "$C_RESET"
-    printf '%s┃%s    [Enter]  accept default (24h)\n' "$C_CYAN" "$C_RESET"
-    printf '%s┃%s    [c]      cancel — back to main menu\n' "$C_CYAN" "$C_RESET"
-    printf '%s┗%s┛%s\n' "$C_CYAN" "$RULE" "$C_RESET"
+    _panel_open "$C_CYAN"
+    _panel_row "$C_CYAN" '  %sPaired one-time check — wait between snaps%s' "$C_BOLD" "$C_RESET"
+    _panel_row "$C_CYAN" ''
+    _panel_row "$C_CYAN" '  Snap 1 is taken NOW. A background process wakes up after'
+    _panel_row "$C_CYAN" '  the chosen wait to take snap 2 and finalize the bundle.'
+    _panel_row "$C_CYAN" ''
+    _panel_row "$C_CYAN" '  Quit anytime — the background process keeps running.'
+    _panel_row "$C_CYAN" '  Re-attach to take snap 2 early via [2] or to finalize via [6].'
+    _panel_row "$C_CYAN" ''
+    _panel_row "$C_CYAN" '  Wait between snaps  (default 24h · range %s – 7d)' "$min_label"
+    _panel_row "$C_CYAN" ''
+    _panel_row "$C_CYAN" '    [N]      type a number with unit (e.g. 6h, 12h, 2d)'
+    _panel_row "$C_CYAN" '    [Enter]  accept default (24h)'
+    _panel_row "$C_CYAN" '    [c]      cancel — back to main menu'
+    _panel_close "$C_CYAN"
   } >&2
   local raw parsed
   while true; do
@@ -5484,24 +5507,20 @@ prompt_pair_inflight_action() {
     delta_sec=$(_iso_elapsed_sec "$snap1_at")
   fi
   {
-    printf '\n%s┏%s┓%s\n' "$C_CYAN" "$RULE" "$C_RESET"
-    printf '%s┃%s  %sOne-time pair — snap 2 pending%s\n' \
-      "$C_CYAN" "$C_RESET" "$C_BOLD" "$C_RESET"
-    printf '%s┃%s\n' "$C_CYAN" "$C_RESET"
-    printf '%s┃%s  Snap 1 captured:   %s   (%s ago)\n' \
-      "$C_CYAN" "$C_RESET" "$(_fmt_local_ts "${snap1_at:-}")" "$(_fmt_seconds_short "$delta_sec")"
-    printf '%s┃%s  Planned wait:      %s   (at least %s recommended)\n' \
-      "$C_CYAN" "$C_RESET" "$(_fmt_seconds_short "${duration_sec:-86400}")" \
+    _panel_open "$C_CYAN"
+    _panel_row "$C_CYAN" '  %sOne-time pair — snap 2 pending%s' "$C_BOLD" "$C_RESET"
+    _panel_row "$C_CYAN" ''
+    _panel_row "$C_CYAN" '  Snap 1 captured:   %s   (%s ago)' "$(_fmt_local_ts "${snap1_at:-}")" "$(_fmt_seconds_short "$delta_sec")"
+    _panel_row "$C_CYAN" '  Planned wait:      %s   (at least %s recommended)' "$(_fmt_seconds_short "${duration_sec:-86400}")" \
       "$(_fmt_seconds_short "${MC_PAIR_MIN_DURATION_SEC:-3600}")"
     if [ "$delta_sec" -lt "${duration_sec:-86400}" ]; then
-      printf '%s┃%s  %s⚠ taking snap 2 now will short-cut the planned wait%s\n' \
-        "$C_CYAN" "$C_RESET" "$C_YELLOW" "$C_RESET"
+      _panel_row "$C_CYAN" '  %s⚠ taking snap 2 now will short-cut the planned wait%s' "$C_YELLOW" "$C_RESET"
     fi
-    printf '%s┃%s\n' "$C_CYAN" "$C_RESET"
-    printf '%s┃%s    [c]  cancel — back to main menu, bg keeps running (default)\n' "$C_CYAN" "$C_RESET"
-    printf '%s┃%s    [y]  take snap 2 now — SHORT-CUTS the planned wait; bundle ready\n' "$C_CYAN" "$C_RESET"
-    printf '%s┃%s    [r]  restart — discard snap 1, take a fresh snap 1 (loses planned wait)\n' "$C_CYAN" "$C_RESET"
-    printf '%s┗%s┛%s\n' "$C_CYAN" "$RULE" "$C_RESET"
+    _panel_row "$C_CYAN" ''
+    _panel_row "$C_CYAN" '    [c]  cancel — back to main menu, bg keeps running (default)'
+    _panel_row "$C_CYAN" '    [y]  take snap 2 now — SHORT-CUTS the planned wait; bundle ready'
+    _panel_row "$C_CYAN" '    [r]  restart — discard snap 1, take a fresh snap 1 (loses planned wait)'
+    _panel_close "$C_CYAN"
   } >&2
   local ans
   read -r -p "  Choice [c]: " ans
@@ -5529,43 +5548,36 @@ prompt_pair_early_finalize_confirm() {
   local below_recommended=0
   [ "$delta_sec" -lt "$min_recommended" ] && below_recommended=1
   {
-    printf '\n%s┏%s┓%s\n' "$C_YELLOW" "$RULE" "$C_RESET"
+    _panel_open "$C_YELLOW"
     if [ "$dead" = 1 ]; then
-      printf '%s┃%s  %s⚠ Paired one-time check — background scheduler died%s\n' \
-        "$C_YELLOW" "$C_RESET" "$C_BOLD" "$C_RESET"
+      _panel_row "$C_YELLOW" '  %s⚠ Paired one-time check — background scheduler died%s' "$C_BOLD" "$C_RESET"
     else
-      printf '%s┃%s  %s⚠ Paired one-time check is mid-flight%s\n' \
-        "$C_YELLOW" "$C_RESET" "$C_BOLD" "$C_RESET"
+      _panel_row "$C_YELLOW" '  %s⚠ Paired one-time check is mid-flight%s' "$C_BOLD" "$C_RESET"
     fi
-    printf '%s┃%s\n' "$C_YELLOW" "$C_RESET"
-    printf '%s┃%s  Snap 1 captured:   %s   (%s ago)\n' \
-      "$C_YELLOW" "$C_RESET" "$(_fmt_local_ts "${snap1_at:-}")" "$(_fmt_seconds_short "$delta_sec")"
+    _panel_row "$C_YELLOW" ''
+    _panel_row "$C_YELLOW" '  Snap 1 captured:   %s   (%s ago)' "$(_fmt_local_ts "${snap1_at:-}")" "$(_fmt_seconds_short "$delta_sec")"
     if [ "$dead" = 1 ]; then
-      printf '%s┃%s  Snap 2:            not taken — the scheduler is gone   (planned wait %s)\n' \
-        "$C_YELLOW" "$C_RESET" "$(_fmt_seconds_short "${duration_sec:-86400}")"
+      _panel_row "$C_YELLOW" '  Snap 2:            not taken — the scheduler is gone   (planned wait %s)' "$(_fmt_seconds_short "${duration_sec:-86400}")"
     else
-      printf '%s┃%s  Snap 2 scheduled:  in %s   (planned wait %s)\n' \
-        "$C_YELLOW" "$C_RESET" \
+      _panel_row "$C_YELLOW" '  Snap 2 scheduled:  in %s   (planned wait %s)' \
         "$(_fmt_seconds_short "$remaining")" \
         "$(_fmt_seconds_short "${duration_sec:-86400}")"
     fi
-    printf '%s┃%s\n' "$C_YELLOW" "$C_RESET"
-    printf '%s┃%s  Finalizing NOW takes snap 2 immediately and abandons the\n' "$C_YELLOW" "$C_RESET"
-    printf '%s┃%s  planned wait. The snap1→snap2 delta drives the rate-based\n' "$C_YELLOW" "$C_RESET"
-    printf '%s┃%s  cards in the report — short windows give noisy / less\n' "$C_YELLOW" "$C_RESET"
-    printf '%s┃%s  representative results.\n' "$C_YELLOW" "$C_RESET"
-    printf '%s┃%s\n' "$C_YELLOW" "$C_RESET"
+    _panel_row "$C_YELLOW" ''
+    _panel_row "$C_YELLOW" '  Finalizing NOW takes snap 2 immediately and abandons the'
+    _panel_row "$C_YELLOW" '  planned wait. The snap1→snap2 delta drives the rate-based'
+    _panel_row "$C_YELLOW" '  cards in the report — short windows give noisy / less'
+    _panel_row "$C_YELLOW" '  representative results.'
+    _panel_row "$C_YELLOW" ''
     if [ "$below_recommended" = "1" ]; then
-      printf '%s┃%s  Recommended minimum delta:  %s≥ %s%s\n' \
-        "$C_YELLOW" "$C_RESET" "$C_BOLD" "$(_fmt_seconds_short "$min_recommended")" "$C_RESET"
-      printf '%s┃%s  Current delta:              %s%s%s   %s⚠ below recommendation%s\n' \
-        "$C_YELLOW" "$C_RESET" "$C_BOLD" "$(_fmt_seconds_short "$delta_sec")" "$C_RESET" \
+      _panel_row "$C_YELLOW" '  Recommended minimum delta:  %s≥ %s%s' "$C_BOLD" "$(_fmt_seconds_short "$min_recommended")" "$C_RESET"
+      _panel_row "$C_YELLOW" '  Current delta:              %s%s%s   %s⚠ below recommendation%s' "$C_BOLD" "$(_fmt_seconds_short "$delta_sec")" "$C_RESET" \
         "$C_YELLOW" "$C_RESET"
-      printf '%s┃%s\n' "$C_YELLOW" "$C_RESET"
+      _panel_row "$C_YELLOW" ''
     fi
-    printf '%s┃%s    [y]  yes, take snap 2 now and finalize\n' "$C_YELLOW" "$C_RESET"
-    printf '%s┃%s    [c]  cancel — back to main menu (default)\n' "$C_YELLOW" "$C_RESET"
-    printf '%s┗%s┛%s\n' "$C_YELLOW" "$RULE" "$C_RESET"
+    _panel_row "$C_YELLOW" '    [y]  yes, take snap 2 now and finalize'
+    _panel_row "$C_YELLOW" '    [c]  cancel — back to main menu (default)'
+    _panel_close "$C_YELLOW"
   } >&2
   local ans
   read -r -p "  Choice [c]: " ans
@@ -5579,18 +5591,16 @@ prompt_pair_recovery_action() {
   state_init "${OUTPUT_DIR:-$PWD}" 2>/dev/null || true
   local snap1_at; snap1_at="$(state_get one_time_first_snap_at)"
   {
-    printf '\n%s┏%s┓%s\n' "$C_YELLOW" "$RULE" "$C_RESET"
-    printf '%s┃%s  %s⚠ One-time pair — background scheduler died%s\n' \
-      "$C_YELLOW" "$C_RESET" "$C_BOLD" "$C_RESET"
-    printf '%s┃%s\n' "$C_YELLOW" "$C_RESET"
-    printf '%s┃%s  Snap 1 is on disk (captured %s) but the scheduled snap 2\n' \
-      "$C_YELLOW" "$C_RESET" "$(_fmt_local_ts "${snap1_at:-}")"
-    printf '%s┃%s  process is gone (OOM-killed, machine restart, etc.).\n' "$C_YELLOW" "$C_RESET"
-    printf '%s┃%s\n' "$C_YELLOW" "$C_RESET"
-    printf '%s┃%s    [y]  take snap 2 now — recovers the pair (default)\n' "$C_YELLOW" "$C_RESET"
-    printf '%s┃%s    [r]  discard snap 1, start a fresh pair\n' "$C_YELLOW" "$C_RESET"
-    printf '%s┃%s    [c]  cancel — back to main menu\n' "$C_YELLOW" "$C_RESET"
-    printf '%s┗%s┛%s\n' "$C_YELLOW" "$RULE" "$C_RESET"
+    _panel_open "$C_YELLOW"
+    _panel_row "$C_YELLOW" '  %s⚠ One-time pair — background scheduler died%s' "$C_BOLD" "$C_RESET"
+    _panel_row "$C_YELLOW" ''
+    _panel_row "$C_YELLOW" '  Snap 1 is on disk (captured %s) but the scheduled snap 2' "$(_fmt_local_ts "${snap1_at:-}")"
+    _panel_row "$C_YELLOW" '  process is gone (OOM-killed, machine restart, etc.).'
+    _panel_row "$C_YELLOW" ''
+    _panel_row "$C_YELLOW" '    [y]  take snap 2 now — recovers the pair (default)'
+    _panel_row "$C_YELLOW" '    [r]  discard snap 1, start a fresh pair'
+    _panel_row "$C_YELLOW" '    [c]  cancel — back to main menu'
+    _panel_close "$C_YELLOW"
   } >&2
   local ans
   read -r -p "  Choice [y]: " ans || { echo >&2; ans=c; }
@@ -5606,7 +5616,7 @@ handle_oneshot_action() {
   local pair_pid; pair_pid="$(state_get one_time_pair_pid)"
   local out_dir="${OUTPUT_DIR:-$PWD}"
 
-  if [ -n "$pair_pid" ] && kill -0 "$pair_pid" 2>/dev/null; then
+  if [ -n "$pair_pid" ] && collector_pid "$pair_pid"; then
     local act; act=$(prompt_pair_inflight_action)
     case "$act" in
       take_now)  pair_finalize_now || { printf '  %s(pair finalize encountered errors — snap 1 is kept; pick [2] to retry)%s\n' "$C_YELLOW" "$C_RESET" >&2; return 1; } ;;
@@ -5656,22 +5666,14 @@ _handle_oneshot_fresh() {
   case "$mode" in
     single)
       echo "" >&2
-      if run_oneshot_mode; then
-        _apply_rerun_removal
-      else
-        RERUN_PENDING=0
-        printf '%s(one-time run reported errors)%s\n' "$C_RED" "$C_RESET" >&2
-      fi
+      run_oneshot_mode || { RERUN_PENDING=0; echo 'One-time run failed.' >&2; return 1; }
+      _apply_rerun_removal
       ;;
     pair)
       local dur; dur=$(prompt_pair_duration)
       [ "$dur" = "cancel" ] && { RERUN_PENDING=0; return 2; }
-      if run_oneshot_pair_start "$dur"; then
-        _apply_rerun_removal
-      else
-        RERUN_PENDING=0
-        printf '%s(pair start failed)%s\n' "$C_RED" "$C_RESET" >&2
-      fi
+      run_oneshot_pair_start "$dur" || { RERUN_PENDING=0; echo 'Pair start failed.' >&2; return 1; }
+      _apply_rerun_removal
       ;;
     cancel|*) return 2 ;;
   esac
@@ -5726,7 +5728,7 @@ add_another_source() {
   else
     case "$_new_root_raw" in
       "~")   _new_root="$HOME" ;;
-      "~/"*) _new_root="$HOME/${_new_root_raw#~/}" ;;
+      "~/"*) _new_root="$HOME/${_new_root_raw#"~/"}" ;;
       /*)    _new_root="$_new_root_raw" ;;
       *)     _new_root="$_default_root/$_new_root_raw" ;;
     esac
@@ -5772,7 +5774,7 @@ add_another_source() {
     for _pf in "$_existing_dir"/mysql_collector_time_series_*.pid "$_existing_dir"/mysql_collector_pair_*.pid; do
       [ -f "$_pf" ] || continue
       _live_pid="$(cat "$_pf" 2>/dev/null | tr -d '[:space:]')"
-      if [ -n "$_live_pid" ] && kill -0 "$_live_pid" 2>/dev/null; then
+      if [ -n "$_live_pid" ] && collector_pid "$_live_pid"; then
         break
       fi
       _live_pid=""
@@ -5832,7 +5834,7 @@ abort_collector() {
 
   printf '\n  %s→ no more DB queries will be issued%s\n' "$C_DIM" "$C_RESET" >&2
 
-  local killed_any=0 sub
+  local killed_any=0
   _abort_kill_dir() {
     local d="${1%/}" pp cand
     for pp in "$d"/mysql_collector_time_series_*.pid; do
@@ -5856,14 +5858,8 @@ abort_collector() {
       fi
     done
   }
-  local _abort_dirs="" _ad
-  if [ -d "${OUTPUT_ROOT:-}" ]; then
-    for sub in "$OUTPUT_ROOT"/*/; do
-      [ -d "$sub" ] && _abort_dirs="${_abort_dirs}${sub%/}"$'\n'
-    done
-  fi
-  [ -n "${OUTPUT_DIR:-}" ] && [ -d "$OUTPUT_DIR" ] && _abort_dirs="${_abort_dirs}${OUTPUT_DIR}"$'\n'
-  _abort_dirs="$(printf '%s%s' "$_abort_dirs" "$MENU_SOURCE_DIRS" | awk 'NF && !seen[$0]++')"
+  local _abort_dirs _ad
+  _abort_dirs=$(_session_dirs)
 
   while IFS= read -r _ad; do
     [ -d "$_ad" ] && _abort_kill_dir "$_ad"
@@ -5984,7 +5980,7 @@ run_security_audit() {
   _drop_prior_audits "$out_dir" mysql_security "$f_sec"
   local size size_bytes
   size=$(file_size_human "$f_sec")
-  size_bytes=$(stat -f%z "$f_sec" 2>/dev/null || stat -c%s "$f_sec" 2>/dev/null || echo 0)
+  size_bytes=$(_file_bytes "$f_sec")
 
   local _sec_failed_n="${#SEC_AUDIT_FAILED[@]}"
   state_init "$out_dir"
@@ -6017,7 +6013,7 @@ check_schema_grants() {
 
   local missing=() grants=() err v sys_denied=0 view_rights=0 exec_denied=0
   for v in schema_redundant_indexes schema_auto_increment_columns \
-           schema_unused_indexes schema_tables_with_full_table_scans; do
+           schema_unused_indexes x\$schema_tables_with_full_table_scans; do
     err=$(mysql_query "SELECT 1 FROM sys.$v LIMIT 0" 2>&1 >/dev/null) && continue
     case "$err" in
       *1142*|*1044*) sys_denied=1 ;;
@@ -6028,9 +6024,6 @@ check_schema_grants() {
     missing+=("sys views not readable — redundant indexes, auto-increment fill, unused indexes and full-table scans need this")
     grants+=("GRANT SELECT ON sys.* TO $grantee;")
   fi
-  err=$(mysql_query "SELECT sys.format_time(1)" 2>&1 >/dev/null) || {
-    case "$err" in *1370*|*1142*|*1044*) exec_denied=1 ;; esac
-  }
   local ps_ok=1
   if ! mysql_query "SELECT 1 FROM performance_schema.table_io_waits_summary_by_index_usage LIMIT 0" >/dev/null 2>&1; then
     ps_ok=0
@@ -6041,7 +6034,7 @@ check_schema_grants() {
     exec_denied=1
   fi
   if [ "$exec_denied" = "1" ]; then
-    missing+=("sys functions not executable — full-table scans calls sys.format_time()")
+    missing+=("sys functions not executable — a sys view the schema audit reads calls one")
     grants+=("GRANT EXECUTE ON sys.* TO $grantee;")
   fi
 
@@ -6069,6 +6062,7 @@ check_schema_grants() {
   fi
 
   if [ ${#missing[@]} -eq 0 ]; then
+    printf '  Trigger counts cover only tables where this account has TRIGGER. Zero may mean limited visibility.\n' >&2
     if [ -n "$visible" ]; then
       {
         printf '\n  %s⚠ No global SELECT: the schema audit covers only the schemas this user can see:%s\n' "$C_YELLOW" "$C_RESET"
@@ -6108,17 +6102,17 @@ _prompt_int_in_range() {
 
 _confirm_and_maybe_abort() {
   {
-    printf '\n%s┏%s┓%s\n' "$C_RED" "$RULE" "$C_RESET"
-    printf '%s┃%s  %s⚠ Abort collector?%s\n' "$C_RED" "$C_RESET" "$C_BOLD" "$C_RESET"
-    printf '%s┃%s\n' "$C_RED" "$C_RESET"
-    printf '%s┃%s  This stops ALL database activity immediately:\n' "$C_RED" "$C_RESET"
-    printf '%s┃%s    • running time-series samplers will be killed (SIGTERM)\n' "$C_RED" "$C_RESET"
-    printf '%s┃%s    • in-flight catalog queries: their mysql client is stopped (SIGTERM)\n' "$C_RED" "$C_RESET"
-    printf '%s┃%s    • no further queries will be sent to the database\n' "$C_RED" "$C_RESET"
-    printf '%s┃%s\n' "$C_RED" "$C_RESET"
-    printf '%s┃%s  The bundle will still be built from whatever was already collected.\n' "$C_RED" "$C_RESET"
-    printf '%s┃%s\n' "$C_RED" "$C_RESET"
-    printf '%s┃%s  Use this if the collector is impacting the database.\n' "$C_RED" "$C_RESET"
+    _panel_open "$C_RED"
+    _panel_row "$C_RED" '  %s⚠ Abort collector?%s' "$C_BOLD" "$C_RESET"
+    _panel_row "$C_RED" ''
+    _panel_row "$C_RED" '  This stops ALL database activity immediately:'
+    _panel_row "$C_RED" '    • running time-series samplers will be killed (SIGTERM)'
+    _panel_row "$C_RED" '    • in-flight catalog queries: their mysql client is stopped (SIGTERM)'
+    _panel_row "$C_RED" '    • no further queries will be sent to the database'
+    _panel_row "$C_RED" ''
+    _panel_row "$C_RED" '  The bundle will still be built from whatever was already collected.'
+    _panel_row "$C_RED" ''
+    _panel_row "$C_RED" '  Use this if the collector is impacting the database.'
     printf '%s┗%s┛%s\n\n' "$C_RED" "$RULE" "$C_RESET"
   } >&2
   local ans
@@ -6132,22 +6126,21 @@ _confirm_and_maybe_abort() {
 _schema_audit_prompt_timeout() {
   local default_to="${1:-120}"
   {
-    printf '\n%s┏%s┓%s\n' "$C_CYAN" "$RULE" "$C_RESET"
-    printf '%s┃%s  %sSchema audit%s\n' "$C_CYAN" "$C_RESET" "$C_BOLD" "$C_RESET"
-    printf '%s┃%s\n' "$C_CYAN" "$C_RESET"
-    printf '%s┃%s  %s⚠%s  Some queries can be slow on large catalogs or busy hosts.\n' \
-      "$C_CYAN" "$C_RESET" "$C_YELLOW" "$C_RESET"
-    printf '%s┃%s     A short timeout may cause queries to be killed before they return\n' "$C_CYAN" "$C_RESET"
-    printf '%s┃%s     useful results, leaving gaps in the report. If you have seen queries\n' "$C_CYAN" "$C_RESET"
-    printf '%s┃%s     time out previously, raise the timeout here.\n' "$C_CYAN" "$C_RESET"
-    printf '%s┃%s\n' "$C_CYAN" "$C_RESET"
-    printf '%s┃%s  Per-query timeout, in seconds\n' "$C_CYAN" "$C_RESET"
-    printf '%s┃%s    default %s · range 30 – 1800\n' "$C_CYAN" "$C_RESET" "$default_to"
-    printf '%s┃%s\n' "$C_CYAN" "$C_RESET"
-    printf '%s┃%s    [N]      type a number to override   (e.g. 240, 600, 1200)\n' "$C_CYAN" "$C_RESET"
-    printf '%s┃%s    [Enter]  accept default (%s s)\n' "$C_CYAN" "$C_RESET" "$default_to"
-    printf '%s┃%s    [c]      cancel — back to main menu\n' "$C_CYAN" "$C_RESET"
-    printf '%s┗%s┛%s\n' "$C_CYAN" "$RULE" "$C_RESET"
+    _panel_open "$C_CYAN"
+    _panel_row "$C_CYAN" '  %sSchema audit%s' "$C_BOLD" "$C_RESET"
+    _panel_row "$C_CYAN" ''
+    _panel_row "$C_CYAN" '  %s⚠%s  Some queries can be slow on large catalogs or busy hosts.' "$C_YELLOW" "$C_RESET"
+    _panel_row "$C_CYAN" '     A short timeout may cause queries to be killed before they return'
+    _panel_row "$C_CYAN" '     useful results, leaving gaps in the report. If you have seen queries'
+    _panel_row "$C_CYAN" '     time out previously, raise the timeout here.'
+    _panel_row "$C_CYAN" ''
+    _panel_row "$C_CYAN" '  Per-query timeout, in seconds'
+    _panel_row "$C_CYAN" '    default %s · range 30 – 1800' "$default_to"
+    _panel_row "$C_CYAN" ''
+    _panel_row "$C_CYAN" '    [N]      type a number to override   (e.g. 240, 600, 1200)'
+    _panel_row "$C_CYAN" '    [Enter]  accept default (%s s)' "$default_to"
+    _panel_row "$C_CYAN" '    [c]      cancel — back to main menu'
+    _panel_close "$C_CYAN"
   } >&2
 
   _prompt_int_in_range "  Timeout [${default_to}]: " "$default_to" 30 1800
@@ -6157,25 +6150,22 @@ _schema_audit_prompt_rerun() {
   local default_to="${1:-300}"
   local n="${#SCHEMA_AUDIT_QUERY_NAMES[@]}"
   {
-    printf '\n%s┏%s┓%s\n' "$C_CYAN" "$RULE" "$C_RESET"
-    printf '%s┃%s  %sSchema audit  ·  re-run timed-out / skipped queries%s\n' \
-      "$C_CYAN" "$C_RESET" "$C_BOLD" "$C_RESET"
-    printf '%s┃%s\n' "$C_CYAN" "$C_RESET"
-    printf '%s┃%s  Already collected (%d/%d):\n' \
-      "$C_CYAN" "$C_RESET" "$SCHEMA_AUDIT_OK_COUNT" "$n"
+    _panel_open "$C_CYAN"
+    _panel_row "$C_CYAN" '  %sSchema audit  ·  re-run timed-out / skipped queries%s' "$C_BOLD" "$C_RESET"
+    _panel_row "$C_CYAN" ''
+    _panel_row "$C_CYAN" '  Already collected (%d/%d):' "$SCHEMA_AUDIT_OK_COUNT" "$n"
     _schema_audit_rows "$C_CYAN" ok reused
     local rerun_n=$((n - SCHEMA_AUDIT_OK_COUNT))
-    printf '%s┃%s\n' "$C_CYAN" "$C_RESET"
-    printf '%s┃%s  Will be re-run (%d):\n' "$C_CYAN" "$C_RESET" "$rerun_n"
+    _panel_row "$C_CYAN" ''
+    _panel_row "$C_CYAN" '  Will be re-run (%d):' "$rerun_n"
     _schema_audit_rows "$C_CYAN" timeout error skipped
-    printf '%s┃%s\n' "$C_CYAN" "$C_RESET"
-    printf '%s┃%s  Per-query timeout, in seconds  (default %s · range 30 – 1800)\n' \
-      "$C_CYAN" "$C_RESET" "$default_to"
-    printf '%s┃%s\n' "$C_CYAN" "$C_RESET"
-    printf '%s┃%s    [N]      type a number to override   (e.g. 600, 900, 1200)\n' "$C_CYAN" "$C_RESET"
-    printf '%s┃%s    [Enter]  accept default (%s s)\n' "$C_CYAN" "$C_RESET" "$default_to"
-    printf '%s┃%s    [c]      cancel — back to main menu\n' "$C_CYAN" "$C_RESET"
-    printf '%s┗%s┛%s\n' "$C_CYAN" "$RULE" "$C_RESET"
+    _panel_row "$C_CYAN" ''
+    _panel_row "$C_CYAN" '  Per-query timeout, in seconds  (default %s · range 30 – 1800)' "$default_to"
+    _panel_row "$C_CYAN" ''
+    _panel_row "$C_CYAN" '    [N]      type a number to override   (e.g. 600, 900, 1200)'
+    _panel_row "$C_CYAN" '    [Enter]  accept default (%s s)' "$default_to"
+    _panel_row "$C_CYAN" '    [c]      cancel — back to main menu'
+    _panel_close "$C_CYAN"
   } >&2
 
   _prompt_int_in_range "  Timeout [${default_to}]: " "$default_to" 30 1800
@@ -6252,7 +6242,7 @@ run_schema_audit() {
 _schema_audit_record() {
   local out_dir="$1" file="$2" timeout_sec="$3" size size_bytes
   size=$(file_size_human "$file")
-  size_bytes=$(stat -f%z "$file" 2>/dev/null || stat -c%s "$file" 2>/dev/null || echo 0)
+  size_bytes=$(_file_bytes "$file")
   state_init "$out_dir"
   state_set \
     "schema_audit_completed_at=$(now_iso)" \
@@ -6282,48 +6272,43 @@ _schema_audit_show_completion() {
 
   if [ "$failed_n" -eq 0 ]; then
     {
-      printf '\n%s┏%s┓%s\n' "$C_GREEN" "$RULE" "$C_RESET"
-      printf '%s┃%s  %s✓ Schema audit complete%s\n' "$C_GREEN" "$C_RESET" "$C_BOLD" "$C_RESET"
-      printf '%s┃%s\n' "$C_GREEN" "$C_RESET"
-      printf '%s┃%s  Artifact:  %s   %s(%s)%s\n' \
-        "$C_GREEN" "$C_RESET" "${file##*/}" "$C_DIM" "${size:-?}" "$C_RESET"
+      _panel_open "$C_GREEN"
+      _panel_row "$C_GREEN" '  %s✓ Schema audit complete%s' "$C_BOLD" "$C_RESET"
+      _panel_row "$C_GREEN" ''
+      _panel_row "$C_GREEN" '  Artifact:  %s   %s(%s)%s' "${file##*/}" "$C_DIM" "${size:-?}" "$C_RESET"
       [ "${SCHEMA_AUDIT_PSOFF_COUNT:-0}" -gt 0 ] && \
-        printf '%s┃%s  %s%s checks and the top queries skipped: performance_schema is OFF.%s\n' \
-          "$C_GREEN" "$C_RESET" "$C_DIM" "$SCHEMA_AUDIT_PSOFF_COUNT" "$C_RESET"
-      printf '%s┃%s  Will be bundled when you end the collector.\n' "$C_GREEN" "$C_RESET"
-      printf '%s┗%s┛%s\n' "$C_GREEN" "$RULE" "$C_RESET"
+        _panel_row "$C_GREEN" '  %s%s checks and the top queries skipped: performance_schema is OFF.%s' "$C_DIM" "$SCHEMA_AUDIT_PSOFF_COUNT" "$C_RESET"
+      _panel_row "$C_GREEN" '  Will be bundled when you end the collector.'
+      _panel_close "$C_GREEN"
     } >&2
     return 0
   fi
 
   {
-    printf '\n%s┏%s┓%s\n' "$C_YELLOW" "$RULE" "$C_RESET"
-    printf '%s┃%s  %s⚠ Schema audit complete  ·  %d / %d queries succeeded%s\n' \
-      "$C_YELLOW" "$C_RESET" "$C_BOLD" "$SCHEMA_AUDIT_OK_COUNT" "$((n - ${SCHEMA_AUDIT_PSOFF_COUNT:-0}))" "$C_RESET"
+    _panel_open "$C_YELLOW"
+    _panel_row "$C_YELLOW" '  %s⚠ Schema audit complete  ·  %d / %d queries succeeded%s' "$C_BOLD" "$SCHEMA_AUDIT_OK_COUNT" "$((n - ${SCHEMA_AUDIT_PSOFF_COUNT:-0}))" "$C_RESET"
     [ "${SCHEMA_AUDIT_PSOFF_COUNT:-0}" -gt 0 ] && \
-      printf '%s┃%s  %s(%s more skipped: performance_schema is OFF)%s\n' \
-        "$C_YELLOW" "$C_RESET" "$C_DIM" "$SCHEMA_AUDIT_PSOFF_COUNT" "$C_RESET"
-    printf '%s┃%s\n' "$C_YELLOW" "$C_RESET"
+      _panel_row "$C_YELLOW" '  %s(%s more skipped: performance_schema is OFF)%s' "$C_DIM" "$SCHEMA_AUDIT_PSOFF_COUNT" "$C_RESET"
+    _panel_row "$C_YELLOW" ''
     if [ "$SCHEMA_AUDIT_TIMEOUT_COUNT" -gt 0 ]; then
-      printf '%s┃%s  Timed out at %s s:\n' "$C_YELLOW" "$C_RESET" "$prev_timeout"
+      _panel_row "$C_YELLOW" '  Timed out at %s s:' "$prev_timeout"
       _schema_audit_rows "$C_YELLOW" timeout
     fi
     if [ "$SCHEMA_AUDIT_ERROR_COUNT" -gt 0 ]; then
-      printf '%s┃%s  Errored (non-timeout):\n' "$C_YELLOW" "$C_RESET"
+      _panel_row "$C_YELLOW" '  Errored (non-timeout):'
       _schema_audit_rows "$C_YELLOW" error
     fi
     if [ "${SCHEMA_AUDIT_SKIPPED_COUNT:-0}" -gt 0 ]; then
-      printf '%s┃%s  Skipped (Ctrl-C):\n' "$C_YELLOW" "$C_RESET"
+      _panel_row "$C_YELLOW" '  Skipped (Ctrl-C):'
       _schema_audit_rows "$C_YELLOW" skipped
     fi
-    printf '%s┃%s\n' "$C_YELLOW" "$C_RESET"
-    printf '%s┃%s  The report will show "not collected — query timeout" for these.\n' "$C_YELLOW" "$C_RESET"
-    printf '%s┃%s  Artifact:  %s   %s(%s)%s\n' \
-      "$C_YELLOW" "$C_RESET" "$file" "$C_DIM" "${size:-?}" "$C_RESET"
-    printf '%s┃%s\n' "$C_YELLOW" "$C_RESET"
-    printf '%s┃%s    [r]  re-run with a larger timeout (default)\n' "$C_YELLOW" "$C_RESET"
-    printf '%s┃%s    [b]  accept the partial result, back to main menu\n' "$C_YELLOW" "$C_RESET"
-    printf '%s┗%s┛%s\n' "$C_YELLOW" "$RULE" "$C_RESET"
+    _panel_row "$C_YELLOW" ''
+    _panel_row "$C_YELLOW" '  The report will show "not collected — query timeout" for these.'
+    _panel_row "$C_YELLOW" '  Artifact:  %s   %s(%s)%s' "$file" "$C_DIM" "${size:-?}" "$C_RESET"
+    _panel_row "$C_YELLOW" ''
+    _panel_row "$C_YELLOW" '    [r]  re-run with a larger timeout (default)'
+    _panel_row "$C_YELLOW" '    [b]  accept the partial result, back to main menu'
+    _panel_close "$C_YELLOW"
   } >&2
 
   local ans
@@ -6408,7 +6393,7 @@ _schema_audit_show_completion() {
   esac
 }
 
-_SNAP_VARS="CRED_DIR CONN_DEFAULTS_FILE CONN_LOGIN_PATH CONN_HOST CONN_PORT CONN_SOCKET CONN_USER CONN_SSL_MODE CONN_SSL_CA CONN_SSL_CERT CONN_SSL_KEY OUTPUT_ROOT OUTPUT_DIR HOSTNAME_FILE HOSTNAME_S SERVER_VERSION VERSION_COMMENT MAJOR MINOR PATCH PERF_SCHEMA_ON SYS_SCHEMA_OK IS_AURORA AURORA_VERSION IS_MANAGED_MARIADB MANAGED_MARIADB_VENDOR STATE_FILE"
+_SNAP_VARS="CRED_DIR CONN_OVERRIDES CONN_DEFAULTS_FILE CONN_LOGIN_PATH CONN_HOST CONN_PORT CONN_SOCKET CONN_USER CONN_SSL_MODE CONN_SSL_CA CONN_SSL_CERT CONN_SSL_KEY OUTPUT_ROOT OUTPUT_DIR HOSTNAME_FILE HOSTNAME_S SERVER_VERSION VERSION_COMMENT MAJOR MINOR PATCH PERF_SCHEMA_ON SYS_SCHEMA_OK IS_AURORA AURORA_VERSION IS_MANAGED_MARIADB MANAGED_MARIADB_VENDOR STATE_FILE"
 _snapshot_target() {
   local v
   for v in $_SNAP_VARS; do eval "_SNAP_$v=\"\${$v:-}\""; done
@@ -6421,8 +6406,9 @@ _restore_target() {
   for v in $_SNAP_VARS; do eval "$v=\"\${_SNAP_$v:-}\""; done
   [ -n "${OUTPUT_DIR:-}" ] && state_init "$OUTPUT_DIR" 2>/dev/null || true
 }
+# shellcheck disable=SC2034
 _clear_connection() {
-  CRED_DIR=""; CONN_DEFAULTS_FILE=""; CONN_LOGIN_PATH=""; CONN_HOST=""; CONN_PORT=""
+  CRED_DIR=""; CONN_OVERRIDES=" "; CONN_DEFAULTS_FILE=""; CONN_LOGIN_PATH=""; CONN_HOST=""; CONN_PORT=""
   CONN_SOCKET=""; CONN_USER=""; CONN_SSL_MODE=""; CONN_SSL_CA=""; CONN_SSL_CERT=""; CONN_SSL_KEY=""
 }
 
@@ -6432,17 +6418,17 @@ prompt_audits_choice() {
   [ -n "$sec" ] && sec_txt="last run $(_fmt_local_ts "$sec")"
   [ -n "$sch" ] && sch_txt="last run $(_fmt_local_ts "$sch")"
   {
-    printf '\n%s┏%s┓%s\n' "$C_CYAN" "$RULE" "$C_RESET"
-    printf '%s┃%s  %sAudits%s\n' "$C_CYAN" "$C_RESET" "$C_BOLD" "$C_RESET"
-    printf '%s┃%s\n' "$C_CYAN" "$C_RESET"
-    printf '%s┃%s  Security  %s\n' "$C_CYAN" "$C_RESET" "$sec_txt"
-    printf '%s┃%s  Schema    %s\n' "$C_CYAN" "$C_RESET" "$sch_txt"
-    printf '%s┃%s\n' "$C_CYAN" "$C_RESET"
-    printf '%s┃%s    [a]  both, security first (default)\n' "$C_CYAN" "$C_RESET"
-    printf '%s┃%s    [1]  security audit only\n' "$C_CYAN" "$C_RESET"
-    printf '%s┃%s    [2]  schema audit only\n' "$C_CYAN" "$C_RESET"
-    printf '%s┃%s    [c]  cancel — back to main menu\n' "$C_CYAN" "$C_RESET"
-    printf '%s┗%s┛%s\n' "$C_CYAN" "$RULE" "$C_RESET"
+    _panel_open "$C_CYAN"
+    _panel_row "$C_CYAN" '  %sAudits%s' "$C_BOLD" "$C_RESET"
+    _panel_row "$C_CYAN" ''
+    _panel_row "$C_CYAN" '  Security  %s' "$sec_txt"
+    _panel_row "$C_CYAN" '  Schema    %s' "$sch_txt"
+    _panel_row "$C_CYAN" ''
+    _panel_row "$C_CYAN" '    [a]  both, security first (default)'
+    _panel_row "$C_CYAN" '    [1]  security audit only'
+    _panel_row "$C_CYAN" '    [2]  schema audit only'
+    _panel_row "$C_CYAN" '    [c]  cancel — back to main menu'
+    _panel_close "$C_CYAN"
   } >&2
   read -r -p "  Choice [a]: " ans || { echo >&2; ans=c; }
   case "${ans:-a}" in
@@ -6479,7 +6465,7 @@ interactive_menu() {
         state_init "${OUTPUT_DIR:-$PWD}" 2>/dev/null || true
         local _ot_pid
         _ot_pid="$(state_get one_time_pair_pid 2>/dev/null || true)"
-        if ! { [ -n "$_ot_pid" ] && kill -0 "$_ot_pid" 2>/dev/null; } \
+        if ! { [ -n "$_ot_pid" ] && collector_pid "$_ot_pid"; } \
            && ! { [ -d "${OUTPUT_DIR:-$PWD}/snap1" ] && [ -z "$(state_get one_time_completed_at)" ]; }; then
           confirm_rerun one_time
         fi
@@ -6517,7 +6503,7 @@ interactive_menu() {
         state_init "${OUTPUT_DIR:-$PWD}" 2>/dev/null || true
         local _tp_pid _tp_wait=0
         _tp_pid="$(state_get one_time_pair_pid 2>/dev/null || true)"
-        if [ -n "$_tp_pid" ] && kill -0 "$_tp_pid" 2>/dev/null; then
+        if [ -n "$_tp_pid" ] && collector_pid "$_tp_pid"; then
           _tp_wait=1
         elif [ -d "${OUTPUT_DIR:-$PWD}/snap1" ] && [ -z "$(state_get one_time_completed_at)" ]; then
           _tp_wait=1
@@ -6530,16 +6516,16 @@ interactive_menu() {
           [ -n "$_tp_dur" ] && _tp_rem=$(( _tp_dur - _tp_el ))
           [ "$_tp_rem" -lt 0 ] && _tp_rem=0
           {
-            printf '\n%s┏%s┓%s\n' "$C_YELLOW" "$RULE" "$C_RESET"
-            printf '%s┃%s  %s⚠ Paired one-time check is waiting for snap 2%s\n' "$C_YELLOW" "$C_RESET" "$C_BOLD" "$C_RESET"
-            printf '%s┃%s\n' "$C_YELLOW" "$C_RESET"
-            printf '%s┃%s  Snap 1 taken %s ago · snap 2 due in %s\n' "$C_YELLOW" "$C_RESET" \
+            _panel_open "$C_YELLOW"
+            _panel_row "$C_YELLOW" '  %s⚠ Paired one-time check is waiting for snap 2%s' "$C_BOLD" "$C_RESET"
+            _panel_row "$C_YELLOW" ''
+            _panel_row "$C_YELLOW" '  Snap 1 taken %s ago · snap 2 due in %s' \
               "$(_fmt_seconds_short "$_tp_el")" "$(_fmt_seconds_short "$_tp_rem")"
             printf '%s┃%s  Time-series sampling can'\''t start while it waits.\n' "$C_YELLOW" "$C_RESET"
-            printf '%s┃%s\n' "$C_YELLOW" "$C_RESET"
-            printf '%s┃%s    [e]  end now — take snap 2 and build the bundle\n' "$C_YELLOW" "$C_RESET"
-            printf '%s┃%s    [c]  cancel — keep waiting (default)\n' "$C_YELLOW" "$C_RESET"
-            printf '%s┗%s┛%s\n' "$C_YELLOW" "$RULE" "$C_RESET"
+            _panel_row "$C_YELLOW" ''
+            _panel_row "$C_YELLOW" '    [e]  end now — take snap 2 and build the bundle'
+            _panel_row "$C_YELLOW" '    [c]  cancel — keep waiting (default)'
+            _panel_close "$C_YELLOW"
           } >&2
           local _tp_ans=""
           read -r -p "  Choice [c]: " _tp_ans || true
@@ -6603,7 +6589,7 @@ interactive_menu() {
           local _r_labels=() _r_statuses=() _r_bn _r_label _r_status _r_pf _r_p _r_pp
           for _r_src in "${_r_sources[@]}"; do
             _r_bn="$(basename "$_r_src")"
-            if printf '%s\n' "$_r_bn_dups" | grep -qFx "$_r_bn"; then
+            if grep -qFx "$_r_bn" <<< "$_r_bn_dups"; then
               _r_label="$(basename "$(dirname "$_r_src")")/$_r_bn"
             else
               _r_label="$_r_bn"
@@ -6617,7 +6603,7 @@ interactive_menu() {
               for _r_pf in "$_r_src"/mysql_collector_time_series_*.pid "$_r_src"/mysql_collector_pair_*.pid; do
                 [ -f "$_r_pf" ] || continue
                 _r_pp="$(cat "$_r_pf" 2>/dev/null | tr -d '[:space:]')"
-                if [ -n "$_r_pp" ] && kill -0 "$_r_pp" 2>/dev/null; then
+                if [ -n "$_r_pp" ] && collector_pid "$_r_pp"; then
                   _r_p="$_r_pp"
                   break
                 fi
@@ -6632,10 +6618,10 @@ interactive_menu() {
           done
 
           {
-            printf '\n%s┏%s┓%s\n' "$C_CYAN" "$RULE" "$C_RESET"
-            printf '%s┃%s  %sTargets%s\n' "$C_CYAN" "$C_RESET" "$C_BOLD" "$C_RESET"
-            printf '%s┃%s\n' "$C_CYAN" "$C_RESET"
-            printf '%s┃%s  Saved sessions — type a number to switch:\n' "$C_CYAN" "$C_RESET"
+            _panel_open "$C_CYAN"
+            _panel_row "$C_CYAN" '  %sTargets%s' "$C_BOLD" "$C_RESET"
+            _panel_row "$C_CYAN" ''
+            _panel_row "$C_CYAN" '  Saved sessions — type a number to switch:'
             local _r_i _r_sf _r_host _r_user _r_age _r_mt _r_work _r_hosts="" _r_w=0
             for _r_i in "${!_r_sources[@]}"; do
               _r_sf="${_r_sources[$_r_i]}/.collector_state.json"
@@ -6652,7 +6638,7 @@ interactive_menu() {
               if [ "${_r_sources[$_r_i]}" = "${OUTPUT_DIR:-}" ]; then
                 _r_age="this session"
               else
-                _r_mt="$(stat -f %m "$_r_sf" 2>/dev/null || stat -c %Y "$_r_sf" 2>/dev/null || echo "")"
+                _r_mt="$(_dir_mtime "$_r_sf")"
                 if [ -n "$_r_mt" ]; then
                   _r_age="last activity $(_fmt_seconds_short $(( $(date +%s) - _r_mt )) | awk '{print $1}') ago"
                 else
@@ -6664,27 +6650,26 @@ interactive_menu() {
                 *sampler\ running*|*active*) ;;
                 *) _source_has_finalize_work "${_r_sources[$_r_i]}" && _r_work="${C_YELLOW}pending finalize${C_RESET}" ;;
               esac
-              printf '%s┃%s    [%d] %s%-*s%s  %-12s %-22s %s\n' \
-                "$C_CYAN" "$C_RESET" "$((_r_i + 1))" "$C_BOLD" "$_r_w" "$_r_host" "$C_RESET" "${_r_user:--}" "$_r_age" \
+              _panel_row "$C_CYAN" '    [%d] %s%-*s%s  %-12s %-22s %s' "$((_r_i + 1))" "$C_BOLD" "$_r_w" "$_r_host" "$C_RESET" "${_r_user:--}" "$_r_age" \
                 "${_r_work:-${_r_statuses[$_r_i]}}"
               if [ "$(printf '%s' "$_r_hosts" | grep -cxF "$_r_host")" -gt 1 ]; then
-                printf '%s┃%s        %s%s%s\n' "$C_CYAN" "$C_RESET" "$C_DIM" "${_r_sources[$_r_i]}" "$C_RESET"
+                _panel_row "$C_CYAN" '        %s%s%s' "$C_DIM" "${_r_sources[$_r_i]}" "$C_RESET"
               fi
             done
-            printf '%s┃%s\n' "$C_CYAN" "$C_RESET"
+            _panel_row "$C_CYAN" ''
           } >&2
         else
           {
-            printf '\n%s┏%s┓%s\n' "$C_CYAN" "$RULE" "$C_RESET"
-            printf '%s┃%s  %sTargets%s\n' "$C_CYAN" "$C_RESET" "$C_BOLD" "$C_RESET"
-            printf '%s┃%s\n' "$C_CYAN" "$C_RESET"
+            _panel_open "$C_CYAN"
+            _panel_row "$C_CYAN" '  %sTargets%s' "$C_BOLD" "$C_RESET"
+            _panel_row "$C_CYAN" ''
           } >&2
         fi
         {
-          printf '%s┃%s    [n]  connect to a new target — this one keeps running\n' "$C_CYAN" "$C_RESET"
-          printf '%s┃%s    [f]  finish this target (build its bundle), then connect to a new one\n' "$C_CYAN" "$C_RESET"
-          printf '%s┃%s    [c]  cancel\n' "$C_CYAN" "$C_RESET"
-          printf '%s┗%s┛%s\n' "$C_CYAN" "$RULE" "$C_RESET"
+          _panel_row "$C_CYAN" '    [n]  connect to a new target — this one keeps running'
+          _panel_row "$C_CYAN" '    [f]  finish this target (build its bundle), then connect to a new one'
+          _panel_row "$C_CYAN" '    [c]  cancel'
+          _panel_close "$C_CYAN"
         } >&2
         local _r_pick
         read -r -p "  Pick: " _r_pick || true
@@ -6701,7 +6686,7 @@ interactive_menu() {
             ;;
           f|F) ;;
           *)
-            if ! printf '%s' "$_r_pick" | grep -Eq '^[0-9]+$'; then
+            if ! grep -Eq '^[0-9]+$' <<< "$_r_pick"; then
               printf '  %s(unrecognized — type a number from the list, [n], [f] or [c])%s\n' "$C_YELLOW" "$C_RESET" >&2
               continue
             fi
@@ -6717,7 +6702,7 @@ interactive_menu() {
         state_init "${OUTPUT_DIR:-$PWD}" 2>/dev/null || true
         local _sw_pair_pid _sw_pair_done=0
         _sw_pair_pid="$(state_get one_time_pair_pid 2>/dev/null || true)"
-        if [ -n "$_sw_pair_pid" ] && kill -0 "$_sw_pair_pid" 2>/dev/null; then
+        if [ -n "$_sw_pair_pid" ] && collector_pid "$_sw_pair_pid"; then
           case "$(prompt_pair_early_finalize_confirm)" in
             take_now)
               if pair_finalize_now; then
@@ -6760,19 +6745,19 @@ interactive_menu() {
 
         if [ "$needs_finalize" = "1" ]; then
           {
-            printf '\n%s┏%s┓%s\n' "$C_YELLOW" "$RULE" "$C_RESET"
-            printf '%s┃%s  %s⚠ Switching target will finalize the current session first.%s\n' "$C_YELLOW" "$C_RESET" "$C_BOLD" "$C_RESET"
-            printf '%s┃%s\n' "$C_YELLOW" "$C_RESET"
+            _panel_open "$C_YELLOW"
+            _panel_row "$C_YELLOW" '  %s⚠ Switching target will finalize the current session first.%s' "$C_BOLD" "$C_RESET"
+            _panel_row "$C_YELLOW" ''
             if [ -n "$target_pid" ]; then
               local sc="0"
               [ -n "$target_ndjson" ] && [ -f "$target_ndjson" ] && \
                 sc=$(wc -l < "$target_ndjson" 2>/dev/null | tr -d ' ')
-              printf '%s┃%s  Active sampler pid %s will be stopped (SIGTERM)\n' "$C_YELLOW" "$C_RESET" "$target_pid"
-              printf '%s┃%s  and the time-series bundle will be saved (%s samples so far).\n' "$C_YELLOW" "$C_RESET" "$sc"
+              _panel_row "$C_YELLOW" '  Active sampler pid %s will be stopped (SIGTERM)' "$target_pid"
+              _panel_row "$C_YELLOW" '  and the time-series bundle will be saved (%s samples so far).' "$sc"
             fi
-            printf '%s┃%s  Collected files (one-time checks, audits) will be bundled.\n' "$C_YELLOW" "$C_RESET"
-            printf '%s┃%s\n' "$C_YELLOW" "$C_RESET"
-            printf '%s┃%s  Then you will go through the connection wizard for the new target.\n' "$C_YELLOW" "$C_RESET"
+            _panel_row "$C_YELLOW" '  Collected files (one-time checks, audits) will be bundled.'
+            _panel_row "$C_YELLOW" ''
+            _panel_row "$C_YELLOW" '  Then you will go through the connection wizard for the new target.'
             printf '%s┗%s┛%s\n\n' "$C_YELLOW" "$RULE" "$C_RESET"
           } >&2
 
@@ -6842,7 +6827,7 @@ interactive_menu() {
         _pair_pid="$(state_get one_time_pair_pid 2>/dev/null || true)"
         _pair_snap1="${OUTPUT_DIR:-$PWD}/snap1"
         local _pair_asked=0 _pa_rc=0
-        if [ -n "$_pair_pid" ] && kill -0 "$_pair_pid" 2>/dev/null; then
+        if [ -n "$_pair_pid" ] && collector_pid "$_pair_pid"; then
           local _conf; _conf=$(prompt_pair_early_finalize_confirm)
           case "$_conf" in
             take_now)
@@ -6898,18 +6883,15 @@ interactive_menu() {
         if [ -z "$ACTIVE_PID" ] && ! _source_has_any_artifact "$out_dir" \
            && ! any_source_has_live_sampler; then
           {
-            printf '\n%s┏%s┓%s\n' "$C_YELLOW" "$RULE" "$C_RESET"
-            printf '%s┃%s  %sNothing collected this session%s\n' "$C_YELLOW" "$C_RESET" "$C_BOLD" "$C_RESET"
-            printf '%s┃%s\n' "$C_YELLOW" "$C_RESET"
-            printf '%s┃%s  Output dir: %s%s%s\n' "$C_YELLOW" "$C_RESET" "$C_DIM" "$out_dir" "$C_RESET"
-            printf '%s┃%s\n' "$C_YELLOW" "$C_RESET"
-            printf '%s┃%s  %s[c]%s clean up and quit — remove the empty output dir\n' \
-              "$C_YELLOW" "$C_RESET" "$C_BOLD" "$C_RESET"
-            printf '%s┃%s  %s[s]%s save and quit — keep the dir so you can re-attach later\n' \
-              "$C_YELLOW" "$C_RESET" "$C_BOLD" "$C_RESET"
-            printf '%s┃%s  %s[b]%s back to main menu (default)\n' \
-              "$C_YELLOW" "$C_RESET" "$C_BOLD" "$C_RESET"
-            printf '%s┗%s┛%s\n' "$C_YELLOW" "$RULE" "$C_RESET"
+            _panel_open "$C_YELLOW"
+            _panel_row "$C_YELLOW" '  %sNothing collected this session%s' "$C_BOLD" "$C_RESET"
+            _panel_row "$C_YELLOW" ''
+            _panel_row "$C_YELLOW" '  Output dir: %s%s%s' "$C_DIM" "$out_dir" "$C_RESET"
+            _panel_row "$C_YELLOW" ''
+            _panel_row "$C_YELLOW" '  %s[c]%s clean up and quit — remove the empty output dir' "$C_BOLD" "$C_RESET"
+            _panel_row "$C_YELLOW" '  %s[s]%s save and quit — keep the dir so you can re-attach later' "$C_BOLD" "$C_RESET"
+            _panel_row "$C_YELLOW" '  %s[b]%s back to main menu (default)' "$C_BOLD" "$C_RESET"
+            _panel_close "$C_YELLOW"
           } >&2
           local q_choice=""
           if ! read -r -p "  [c]lean / [s]ave / [b]ack [b]: " q_choice; then
@@ -6951,13 +6933,13 @@ interactive_menu() {
             samples=$(wc -l < "$ACTIVE_RUN_NDJSON" 2>/dev/null | tr -d ' ')
           fi
           {
-            printf '\n%s┏%s┓%s\n' "$C_YELLOW" "$RULE" "$C_RESET"
+            _panel_open "$C_YELLOW"
             if [ "$ACTIVE_RUN_KIND" = "pair" ]; then
-              printf '%s┃%s  %s⚠ Pair finalizer still running%s\n' "$C_YELLOW" "$C_RESET" "$C_BOLD" "$C_RESET"
+              _panel_row "$C_YELLOW" '  %s⚠ Pair finalizer still running%s' "$C_BOLD" "$C_RESET"
             else
-              printf '%s┃%s  %s⚠ Background sampler still running%s\n' "$C_YELLOW" "$C_RESET" "$C_BOLD" "$C_RESET"
+              _panel_row "$C_YELLOW" '  %s⚠ Background sampler still running%s' "$C_BOLD" "$C_RESET"
             fi
-            printf '%s┃%s\n' "$C_YELLOW" "$C_RESET"
+            _panel_row "$C_YELLOW" ''
             printf '%s┃%s  %spid%s             %s\n'  "$C_YELLOW" "$C_RESET" "$C_DIM" "$C_RESET" "$ACTIVE_PID"
             if [ "$ACTIVE_RUN_KIND" = "pair" ]; then
               printf '%s┃%s  %ssnap 1 taken%s    %s\n'  "$C_YELLOW" "$C_RESET" "$C_DIM" "$C_RESET" "$ACTIVE_RUN_STARTED"
@@ -7023,24 +7005,21 @@ interactive_menu() {
             _g_sch="$_g_skip"; _sch_status="not run"
           fi
           {
-            printf '\n%s┏%s┓%s\n' "$C_YELLOW" "$RULE" "$C_RESET"
-            printf '%s┃%s  %sQuit — unbundled data on disk%s\n' "$C_YELLOW" "$C_RESET" "$C_BOLD" "$C_RESET"
-            printf '%s┃%s\n' "$C_YELLOW" "$C_RESET"
-            printf '%s┃%s  Inventory:\n' "$C_YELLOW" "$C_RESET"
-            printf '%s┃%s    %s Time-series       %s\n' "$C_YELLOW" "$C_RESET" "$_g_ts"  "$_ts_status"
-            printf '%s┃%s    %s One-time checks   %s\n' "$C_YELLOW" "$C_RESET" "$_g_one" "$_one_status"
-            printf '%s┃%s    %s Security audit    %s\n' "$C_YELLOW" "$C_RESET" "$_g_sec" "$_sec_status"
-            printf '%s┃%s    %s Schema audit      %s\n' "$C_YELLOW" "$C_RESET" "$_g_sch" "$_sch_status"
-            printf '%s┃%s\n' "$C_YELLOW" "$C_RESET"
-            printf '%s┃%s  Output dir: %s%s%s\n' "$C_YELLOW" "$C_RESET" "$C_DIM" "$out_dir" "$C_RESET"
-            printf '%s┃%s\n' "$C_YELLOW" "$C_RESET"
-            printf '%s┃%s  %s[f]%s finalize now and quit — build bundle, ship for analysis\n' \
-              "$C_YELLOW" "$C_RESET" "$C_BOLD" "$C_RESET"
-            printf '%s┃%s  %s[s]%s save state and quit — re-attach later to add data or finalize\n' \
-              "$C_YELLOW" "$C_RESET" "$C_BOLD" "$C_RESET"
-            printf '%s┃%s  %s[b]%s back to main menu (default)\n' \
-              "$C_YELLOW" "$C_RESET" "$C_BOLD" "$C_RESET"
-            printf '%s┗%s┛%s\n' "$C_YELLOW" "$RULE" "$C_RESET"
+            _panel_open "$C_YELLOW"
+            _panel_row "$C_YELLOW" '  %sQuit — unbundled data on disk%s' "$C_BOLD" "$C_RESET"
+            _panel_row "$C_YELLOW" ''
+            _panel_row "$C_YELLOW" '  Inventory:'
+            _panel_row "$C_YELLOW" '    %s Time-series       %s' "$_g_ts"  "$_ts_status"
+            _panel_row "$C_YELLOW" '    %s One-time checks   %s' "$_g_one" "$_one_status"
+            _panel_row "$C_YELLOW" '    %s Security audit    %s' "$_g_sec" "$_sec_status"
+            _panel_row "$C_YELLOW" '    %s Schema audit      %s' "$_g_sch" "$_sch_status"
+            _panel_row "$C_YELLOW" ''
+            _panel_row "$C_YELLOW" '  Output dir: %s%s%s' "$C_DIM" "$out_dir" "$C_RESET"
+            _panel_row "$C_YELLOW" ''
+            _panel_row "$C_YELLOW" '  %s[f]%s finalize now and quit — build bundle, ship for analysis' "$C_BOLD" "$C_RESET"
+            _panel_row "$C_YELLOW" '  %s[s]%s save state and quit — re-attach later to add data or finalize' "$C_BOLD" "$C_RESET"
+            _panel_row "$C_YELLOW" '  %s[b]%s back to main menu (default)' "$C_BOLD" "$C_RESET"
+            _panel_close "$C_YELLOW"
           } >&2
           local q_choice=""
           if ! read -r -p "  [f]inalize / [s]ave / [b]ack [b]: " q_choice; then
@@ -7082,7 +7061,7 @@ dbaas_ssl_warning() {
     REQUIRED | VERIFY_CA | VERIFY_IDENTITY) return 0 ;;
   esac
   local _cipher
-  _cipher=$(mysql_query "SHOW SESSION STATUS LIKE 'Ssl_cipher'" 2>/dev/null | awk '{print $2}')
+  _cipher=$(mysql_query "SHOW SESSION STATUS LIKE 'Ssl_cipher'" 2>/dev/null | awk '{print $2}') || _cipher=""
   [ -n "$_cipher" ] && return 0
   echo "mariadb_collector: $kind endpoint detected — consider --ssl-mode=REQUIRED or VERIFY_IDENTITY" >&2
 }
@@ -7102,7 +7081,7 @@ require_mysql_client() {
 }
 
 _persist_connection_state() {
-  state_init "$OUTPUT_DIR" 2>/dev/null || true
+  state_init "$OUTPUT_DIR" || return 1
   state_set \
     "conn_host=${CONN_HOST:-}" \
     "conn_port=${CONN_PORT:-}" \
@@ -7110,11 +7089,19 @@ _persist_connection_state() {
     "conn_socket=${CONN_SOCKET:-}" \
     "conn_ssl_mode=${CONN_SSL_MODE:-}" \
     "conn_ssl_ca=${CONN_SSL_CA:-}" \
-    "redact=${REDACT:-0}" 2>/dev/null || true
+    "redact=${REDACT:-0}"
 }
 
 main() {
   parse_args "$@" || exit 1
+  if [ "$MODE" = pair-finalizer ] && [ -n "${PAIR_PIDFILE:-}" ] &&
+     [ "$CONN_DEFAULTS_FILE" = "${PAIR_PIDFILE%/*}/auth.cnf" ]; then
+    PAIR_CLEANUP_DIR="${PAIR_PIDFILE%/*}"
+    PAIR_CLEANUP_PIDFILE="$PAIR_PIDFILE"
+    trap '_pair_finalizer_cleanup' EXIT
+  elif [ "$CLEANUP_SELF_CRED" = 1 ]; then
+    trap '_cleanup_child_cred' EXIT
+  fi
   require_mysql_client
 
   sweep_stale_cred_dirs
@@ -7148,7 +7135,7 @@ main() {
         used_wizard=1
       else
         local pair_dir=""
-        pair_dir="$(find_pair_dir_for_pid "$ATTACH_PID" 2>/dev/null)"
+        pair_dir="$(find_pair_dir_for_pid "$ATTACH_PID" 2>/dev/null)" || pair_dir=""
         if [ -n "$pair_dir" ] && [ -d "$pair_dir" ]; then
           printf '  %s↻%s pair finalizer (pid %s) — attaching via %s\n' \
             "$C_DIM" "$C_RESET" "$ATTACH_PID" "$pair_dir" >&2
@@ -7174,20 +7161,9 @@ main() {
         printf '  Use --attach=<dir> only with a directory that holds a previous session.\n' >&2
         exit 1
       fi
-      cd "$dir" 2>/dev/null || { printf 'mysql_collector: cannot cd into %s\n' "$dir" >&2; exit 1; }
-      state_init "$dir"
-      ST_HOST=$(state_get conn_host)
-      ST_PORT=$(state_get conn_port)
-      ST_USER=$(state_get conn_user)
-      ST_SOCKET=$(state_get conn_socket)
-      ST_SSL_MODE=$(state_get conn_ssl_mode)
-      ST_SSL_CA=$(state_get conn_ssl_ca)
-      ST_REDACT=$(state_get redact)
-      ST_OUTPUT_DIR="$dir"
-      ST_PID=""
-      ST_STARTED_AT=""
-      ST_NDJSON=""
-      if { [ -z "$ST_HOST" ] && [ -z "$ST_SOCKET" ]; } || [ -z "$ST_USER" ]; then
+      dir=$(cd "$dir" && pwd) || exit 1
+      sjson="$dir/.collector_state.json"
+      if ! _load_saved_target "$dir"; then
         printf 'mysql_collector: --attach: state file in %s has no saved connection.\n' "$dir" >&2
         printf '  Session was saved before --attach support existed, or before a connection\n' >&2
         printf '  was established. Re-run with --defaults-file=… or the wizard instead.\n' >&2
@@ -7228,7 +7204,10 @@ main() {
   fi
   apply_source_subdir || exit 1
 
-  [ "${MODE:-}" = "pair-finalizer" ] || _persist_connection_state
+  [ "${MODE:-}" = pair-finalizer ] || _persist_connection_state || {
+    echo "Cannot save connection state in $OUTPUT_DIR" >&2
+    exit 1
+  }
 
   case "${MODE:-}" in
     oneshot)
