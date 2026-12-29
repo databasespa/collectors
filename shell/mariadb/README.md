@@ -196,7 +196,7 @@ GRANT REPLICA MONITOR ON *.* TO 'collector'@'%';
 |---|---|
 | Snapshot and time series | `PROCESS` |
 | Schema audit | `SELECT` on `*.*`, `sys.*`, `performance_schema.*` |
-| Security audit | `SELECT` on `mysql.user`, `mysql.roles_mapping` |
+| Security audit | `SELECT` on `mysql.user`, `mysql.roles_mapping`; optional `mysql.global_priv` (skips locked accounts, finds admin privileges such as `CONNECTION ADMIN`) |
 
 Restrict `'%'` to your bastion or application subnet where possible. On DBaaS
 the admin user usually has all of these already.
