@@ -2023,7 +2023,7 @@ FROM (SELECT COUNT(*) AS cnt FROM ({SUBQUERY}) c) summary;"
     WHERE (user, host) IN ($dyn_holders)
       AND $unlocked AND $user_filter"
   [ -z "${IGNORE_USERS_CSV:-}" ] && s_dynamic="$s_dynamic AND $rds_master_filter"
-  local s_anon="SELECT user, host FROM mysql.user WHERE user = ''"
+  local s_anon="SELECT user, host FROM mysql.user WHERE user = '' AND account_locked = 'N'"
   local s_wildcard
   s_wildcard="SELECT user, host FROM mysql.user
     WHERE host = '%' AND ($(_has_priv Super_priv) OR (user, host) IN ($dyn_holders))
@@ -2113,9 +2113,13 @@ SELECT JSON_OBJECT(
     for c in $other_cols; do out+="${out:+ OR }$1$c = 'Y'"; done
     printf '(%s)' "$out"
   }
+  local any_dyn="$role_closure
+      SELECT USER, HOST FROM mysql.global_grants
+      UNION
+      SELECT rc.u, rc.h FROM rc JOIN mysql.global_grants g ON g.USER = rc.ru AND g.HOST = rc.rh"
   repl_other="($(_any_priv '') OR (user, host) IN ($role_closure
       SELECT rc.u, rc.h FROM rc JOIN mysql.user r ON r.user = rc.ru AND r.host = rc.rh
-      WHERE $(_any_priv r.)) OR (user, host) IN ($dyn_holders))"
+      WHERE $(_any_priv r.)) OR (user, host) IN ($any_dyn))"
   local q_priv_audit
   q_priv_audit="
 SELECT JSON_OBJECT(

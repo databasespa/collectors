@@ -2057,12 +2057,14 @@ FROM (SELECT COUNT(*) AS cnt FROM ({SUBQUERY}) c) summary;"
   s_super="SELECT user, host FROM mysql.user
     WHERE $(_has_priv Super_priv) AND $user_filter AND $sys_acct_filter AND $lock_filter"
   [ -z "${IGNORE_USERS_CSV:-}" ] && s_super="$s_super AND $rds_master_filter"
-  local s_anon="SELECT user, host FROM mysql.user WHERE user = ''"
+  local s_anon="SELECT user, host FROM mysql.user WHERE user = '' AND $lock_filter"
   local s_wildcard
   local admin_via_role="0=1"
-  [ "$admin_bits_filter" != "0=1" ] && admin_via_role="(user, host) IN ($role_closure
+  [ "$admin_bits_filter" != "0=1" ] && admin_via_role="((user, host) IN ($role_closure
         SELECT rc.u, rc.h FROM rc JOIN mysql.global_priv g ON g.User = rc.r AND g.Host = ''
-        WHERE $(_admin_bits g))"
+        WHERE $(_admin_bits g))
+      OR EXISTS (SELECT 1 FROM mysql.global_priv g
+        WHERE g.User = 'PUBLIC' AND g.Host = '' AND $(_admin_bits g)))"
   s_wildcard="SELECT user, host FROM mysql.user
     WHERE host = '%' AND ($(_has_priv Super_priv) OR $admin_bits_filter OR $admin_via_role)
       AND $cred_filter"
@@ -2130,7 +2132,9 @@ SELECT JSON_OBJECT(
   }
   repl_other="($(_any_priv '') OR (user, host) IN ($role_closure
       SELECT rc.u, rc.h FROM rc JOIN mysql.user r ON r.user = rc.r AND r.is_role = 'Y'
-      WHERE $(_any_priv r.)) OR $admin_bits_filter OR $admin_via_role)"
+      WHERE $(_any_priv r.))
+    OR EXISTS (SELECT 1 FROM mysql.user p WHERE p.user = 'PUBLIC' AND p.is_role = 'Y' AND $(_any_priv p.))
+    OR $admin_bits_filter OR $admin_via_role)"
   local q_priv_audit
   q_priv_audit="
 SELECT JSON_OBJECT(

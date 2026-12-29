@@ -137,7 +137,7 @@ Each account check returns a count and up to 50 `user@host` names
 (`remote_users_ssl` returns the count only);
 `priv_audit` lists every account it finds. Passwords and password hashes are
 never copied out: the comparisons run on the server. Built-in service
-accounts are left out; `--ignore-users=` changes the list.
+accounts and locked accounts are left out; `--ignore-users=` changes the list.
 
 | Check | What it looks for |
 |---|---|
@@ -148,9 +148,9 @@ accounts are left out; `--ignore-users=` changes the list.
 | `users_with_super_privilege` | Accounts holding `SUPER`, directly or through a role |
 | `users_with_dynamic_admin_privs` | Accounts holding dynamic admin privileges (`SYSTEM_VARIABLES_ADMIN` and similar) |
 | `anonymous_users` | Accounts with an empty user name |
-| `admins_with_wildcard_host` | Accounts holding `SUPER` that can connect from any host (`%`) |
+| `admins_with_wildcard_host` | Accounts holding `SUPER` or one of the dynamic admin privileges the collector checks (`BINLOG_ADMIN`, `REPLICATION_SLAVE_ADMIN`, `GROUP_REPLICATION_ADMIN`, `CONNECTION_ADMIN`, `SET_USER_ID`, `SYSTEM_VARIABLES_ADMIN`, `BACKUP_ADMIN`, `SET_ANY_DEFINER`, `ALLOW_NONEXISTENT_DEFINER`, `ROLE_ADMIN`, `SYSTEM_USER`, `ENCRYPTION_KEY_ADMIN`, `PERSIST_RO_VARIABLES_ADMIN`, `AUDIT_ADMIN`, `AUTHENTICATION_POLICY_ADMIN`), directly or through a role, that can connect from any host (`%`) |
 | `remote_users_ssl` | Remote accounts that do not require TLS |
-| `priv_audit` | Non-admin accounts holding `FILE`, `PROCESS`, `SHUTDOWN`, `CREATE USER`, `GRANT OPTION`, `REPLICATION SLAVE` or `SUPER`, each with the role it comes from |
+| `priv_audit` | Non-admin accounts holding `FILE`, `PROCESS`, `SHUTDOWN`, `CREATE USER`, `GRANT OPTION`, `REPLICATION SLAVE` or `SUPER`, each with the role it comes from. Accounts holding all seven are listed once as full admins; for them, the role shown is the one granting `SUPER`. `REPLICATION SLAVE` lists only accounts that also hold another global privilege besides `REPLICATION CLIENT`, so a dedicated replication account is not listed. |
 | `validate_password`, `password_policy`, `failed_login_protection` | The `validate_password` component or plugin and its settings, password expiry and reuse settings, connection control and accounts with failed-login lockout |
 | `ssl_enforcement`, `tls_config` | `require_secure_transport`, `tls_version` and `admin_tls_version` |
 | `risky_globals`, `config_audit` | `local_infile`, `secure_file_priv`, `skip_grant_tables`, `general_log`, a `test` schema, `bind_address` and similar settings |
