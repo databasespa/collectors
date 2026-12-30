@@ -108,6 +108,13 @@ file in the bundle is plain JSON, so you can open it and see exactly what you
 share. Time-series samples are gzipped (`.ndjson.gz`): `gzip -dc` shows one
 JSON record per line.
 
+Every query has a time limit: 300 s by default, and the schema audit uses its
+own (120 s by default, set when the audit starts). The server stops a `SELECT`
+that runs longer, so a slow read does not keep running on the server; the
+client stops waiting for any other statement 30 s after the limit (when
+`timeout` or `gtimeout` is installed). Set
+`MC_QUERY_TIMEOUT_SEC` to change the 300 s.
+
 ### Snapshot and time series (always)
 
 - `SHOW GLOBAL STATUS` counters (once, or once per sample) and all global
@@ -116,9 +123,14 @@ JSON record per line.
 - InnoDB internals, in the snapshot and in every sample: history list length,
   active transactions, buffer pool young / not-young rates and the deadlock
   counter.
+- Counts only: the replication channels configured on the server, and the
+  user InnoDB tablespaces with how many of them are encrypted.
 - The latest deadlocks and foreign-key errors from `SHOW ENGINE INNODB STATUS`,
   with lock, table and index names, plus SQL text, client host/user and row
   data. `--redact` removes the last three.
+- On a replica, in every time-series sample: each replication channel's name,
+  `Seconds_Behind_Source` and whether its IO and SQL threads run (needs the optional
+  `REPLICATION CLIENT` grant below). `--redact` hashes channel names.
 - At the end of a time-series run, the top queries (below).
 
 ### Top queries (time series and schema audit, when `performance_schema` is on)
@@ -144,8 +156,6 @@ accounts and locked accounts are left out; `--ignore-users=` changes the list.
 | `users_with_password_equal_username` | Password equal to the user name |
 | `users_with_empty_password` | Empty password (socket-auth and anonymous accounts excluded) |
 | `users_with_native_password_plugin` | Accounts on `mysql_native_password` |
-| `users_with_empty_auth_plugin` | Accounts with no authentication plugin |
-| `users_with_super_privilege` | Accounts holding `SUPER`, directly or through a role |
 | `users_with_dynamic_admin_privs` | Accounts holding one of the dynamic admin privileges listed under `admins_with_wildcard_host` |
 | `anonymous_users` | Accounts with an empty user name |
 | `admins_with_wildcard_host` | Accounts holding `SUPER` or one of the dynamic admin privileges the collector checks (`BINLOG_ADMIN`, `REPLICATION_SLAVE_ADMIN`, `GROUP_REPLICATION_ADMIN`, `CONNECTION_ADMIN`, `SET_USER_ID`, `SYSTEM_VARIABLES_ADMIN`, `BACKUP_ADMIN`, `SET_ANY_DEFINER`, `ALLOW_NONEXISTENT_DEFINER`, `ROLE_ADMIN`, `SYSTEM_USER`, `ENCRYPTION_KEY_ADMIN`, `PERSIST_RO_VARIABLES_ADMIN`, `AUDIT_ADMIN`, `AUTHENTICATION_POLICY_ADMIN`, `SESSION_VARIABLES_ADMIN`, `VERSION_TOKEN_ADMIN`, `CLONE_ADMIN`, `INNODB_REDO_LOG_ENABLE`, `BINLOG_ENCRYPTION_ADMIN`, `AUDIT_ABORT_EXEMPT`, `FIREWALL_EXEMPT`), directly or through a role, that can connect from any host (`%`) |
@@ -188,7 +198,8 @@ Create a dedicated user:
 ```sql
 CREATE USER 'collector'@'%' IDENTIFIED BY 'choose-a-strong-password';
 GRANT PROCESS, SELECT ON *.* TO 'collector'@'%';
--- Optional, shows primary / replica role in [4] Server info:
+-- Optional, shows primary / replica role in [4] Server info and lets a
+-- time-series run chart replication lag on a replica:
 GRANT REPLICATION CLIENT ON *.* TO 'collector'@'%';
 ```
 
@@ -215,11 +226,12 @@ the admin user usually has all of these already.
 | `--redact` | Hash the server host name, the connection host and the security audit's account hosts in JSON, file and folder names, and strip SQL text, client host/user and row data from deadlock and foreign-key captures |
 | `--attach=PID-OR-DIR` | Return to a running sampler or a saved session |
 
-Environment: `MYSQL_PWD`, `MYSQL_HOST`, `NO_COLOR`.
+Environment: `MYSQL_PWD`, `MYSQL_HOST`, `NO_COLOR`, `MC_QUERY_TIMEOUT_SEC`.
 
 ## Safety
 
-- Read-only: only `SELECT`, `SHOW` and status queries.
+- Read-only: only `SELECT`, `SHOW` and status queries; each session sets only
+  its own `max_execution_time`.
 - Audits never run on their own.
 - `--redact` hashes the server host name (`hostname`, `report_host` and
   where it appears in other variable values), the connection host and the

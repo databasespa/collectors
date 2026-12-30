@@ -769,6 +769,7 @@ ${B}ENVIRONMENT${N}
     ${G}MYSQL_HOST${N}                  Default host for the connection wizard
                                 ${D}(operator can still override at the prompt)${N}
     ${G}NO_COLOR${N}                    Set to any value to disable ANSI colors
+    ${G}MC_QUERY_TIMEOUT_SEC${N}        Time limit per query in seconds (default 300)
 
 ${B}AT A GLANCE${N}
     ${G}●${N} Read-only — never modifies the server
@@ -879,6 +880,17 @@ hydrate_conn_host_from_defaults() {
   return 0
 }
 
+QUERY_TIMEOUT_SEC=300
+SESSION_LIMIT_OFF=0
+
+_query_timeout_sec() {
+  if [[ "${MC_QUERY_TIMEOUT_SEC:-}" =~ ^[1-9][0-9]{0,5}$ ]]; then
+    printf '%s' "$MC_QUERY_TIMEOUT_SEC"
+  else
+    printf '%s' "$QUERY_TIMEOUT_SEC"
+  fi
+}
+
 mysql_session() {
   local remaining connect=10
   local -a cmd=(mysql)
@@ -893,13 +905,16 @@ mysql_session() {
     if command -v gtimeout >/dev/null 2>&1; then cmd=(gtimeout "$remaining" mysql)
     elif command -v timeout >/dev/null 2>&1; then cmd=(timeout "$remaining" mysql)
     fi
-  elif [ -n "${query_timeout:-}" ]; then
-    if command -v gtimeout >/dev/null 2>&1; then cmd=(gtimeout "$query_timeout" mysql)
-    elif command -v timeout >/dev/null 2>&1; then cmd=(timeout "$query_timeout" mysql)
+  else
+    local qt="${query_timeout:-$(( $(_query_timeout_sec) + 30 ))}"
+    if command -v gtimeout >/dev/null 2>&1; then cmd=(gtimeout "$qt" mysql)
+    elif command -v timeout >/dev/null 2>&1; then cmd=(timeout "$qt" mysql)
     fi
   fi
   _build_mysql_arg_array
-  _MYSQL_ARGS+=("--connect-timeout=$connect" -A -s -N "--init-command=SET NAMES utf8mb4")
+  local init="SET NAMES utf8mb4"
+  [ "${SESSION_LIMIT_OFF:-0}" = 1 ] || init="$init, max_statement_time=$(_query_timeout_sec)"
+  _MYSQL_ARGS+=("--connect-timeout=$connect" -A -s -N "--init-command=$init")
   if [ "${escaped_tsv:-0}" = 1 ]; then _MYSQL_ARGS+=(--batch --skip-raw)
   else _MYSQL_ARGS+=(--raw); fi
   "${cmd[@]}" "${_MYSQL_ARGS[@]}" "$@"
@@ -940,9 +955,19 @@ run_capability_probe() {
   @@performance_schema,
   IFNULL(@@version_comment, '');"
   local row
+  SESSION_LIMIT_OFF=0
   if ! row=$(mysql_query "$probe" 2>/dev/null); then
-    echo "mariadb_collector: capability probe failed (cannot connect or query)" >&2
-    return 1
+    if row=$(SESSION_LIMIT_OFF=1 mysql_query "$probe" 2>/dev/null); then
+      SESSION_LIMIT_OFF=1
+      if command -v gtimeout >/dev/null 2>&1 || command -v timeout >/dev/null 2>&1; then
+        echo "mariadb_collector: the server refused the session time limit; queries keep only the client deadline" >&2
+      else
+        echo "mariadb_collector: the server refused the session time limit; queries run without a time limit (no timeout or gtimeout found)" >&2
+      fi
+    else
+      echo "mariadb_collector: capability probe failed (cannot connect or query)" >&2
+      return 1
+    fi
   fi
   parse_capability_row "$row" || return 1
 
@@ -1427,6 +1452,25 @@ write_checks_json() {
   local latest_deadlock_sql="NULL"
   [ -n "$latest_deadlock_raw" ] && latest_deadlock_sql="$(printf "'%s'" "$(sql_escape "$latest_deadlock_raw")")"
 
+  local replica_channels_sql="NULL" rc
+  if rc=$(query_timeout=15 escaped_tsv=1 mysql_query "SHOW ALL SLAVES STATUS" 2>/dev/null); then
+    replica_channels_sql=$(printf '%s' "$rc" | grep -c . || true)
+  elif [ "$(query_timeout=15 mysql_query "SELECT @@performance_schema" 2>/dev/null || true)" = 1 ]; then
+    rc=$(query_timeout=15 mysql_query "SET STATEMENT max_statement_time=10 FOR SELECT COUNT(*) FROM performance_schema.replication_connection_configuration" 2>/dev/null) || rc=""
+    [[ "$rc" =~ ^[0-9]+$ ]] && replica_channels_sql="$rc"
+  fi
+
+  local table_encryption_sql="NULL" te
+  te=$(query_timeout=30 mysql_query "SET STATEMENT max_statement_time=20 FOR SELECT
+      (SELECT COUNT(*) FROM information_schema.INNODB_SYS_TABLESPACES
+        WHERE NAME LIKE '%/%' AND NAME NOT LIKE 'mysql/%' AND NAME NOT LIKE 'sys/%'),
+      (SELECT COUNT(*) FROM information_schema.INNODB_TABLESPACES_ENCRYPTION
+        WHERE ENCRYPTION_SCHEME = 1 AND ROTATING_OR_FLUSHING = 0
+          AND NAME LIKE '%/%' AND NAME NOT LIKE 'mysql/%' AND NAME NOT LIKE 'sys/%')" 2>/dev/null) || te=""
+  if [[ "$te" =~ ^([0-9]+)[[:space:]]+([0-9]+)$ ]]; then
+    table_encryption_sql="JSON_OBJECT('tables', ${BASH_REMATCH[1]}, 'encrypted', ${BASH_REMATCH[2]})"
+  fi
+
   local conn_host_sql host_sql
   _host_expressions
 
@@ -1447,7 +1491,9 @@ SELECT JSON_OBJECT(
   'connection_type',    '$conn_type',
   'innodb_stats_on_metadata', CAST(@@innodb_stats_on_metadata AS CHAR),  -- MariaDB returns ON/OFF (string), so CAST is REQUIRED for valid JSON (MySQL returns 0/1)
   'innodb',                   $INNODB_SNAPSHOT_SQL,
-  'latest_deadlock_ts',       $latest_deadlock_sql
+  'latest_deadlock_ts',       $latest_deadlock_sql,
+  'replica_channels',         $replica_channels_sql,
+  'table_encryption',         $table_encryption_sql
 );
 SQL
 }
@@ -1848,7 +1894,7 @@ SELECT JSON_OBJECT(
     printf '  %s[%d/%d]%s %s%-58s%s ▸ running…' \
       "$C_DIM" "$idx" "$progress_total" "$C_RESET" "$C_BOLD" "$label" "$C_RESET" >&2
     start_ts=$SECONDS
-    val=$(sql_value_from_query "$sql" "$name")
+    val=$(query_timeout=$((timeout_sec + 30)) sql_value_from_query "$sql" "$name")
     end_ts=$SECONDS
     elapsed=$((end_ts - start_ts))
 
@@ -2051,12 +2097,6 @@ FROM (SELECT COUNT(*) AS cnt FROM ({SUBQUERY}) c) summary;"
   local s_native="SELECT user, host FROM mysql.user
     WHERE plugin = 'mysql_native_password' AND authentication_string <> 'invalid'
       AND $cred_filter"
-  local s_empty_plugin="SELECT user, host FROM mysql.user
-    WHERE plugin = '' AND $cred_filter"
-  local s_super
-  s_super="SELECT user, host FROM mysql.user
-    WHERE $(_has_priv Super_priv) AND $user_filter AND $sys_acct_filter AND $lock_filter"
-  [ -z "${IGNORE_USERS_CSV:-}" ] && s_super="$s_super AND $rds_master_filter"
   local s_anon="SELECT user, host FROM mysql.user WHERE user = '' AND $lock_filter"
   local s_wildcard
   local admin_via_role="0=1"
@@ -2174,8 +2214,6 @@ SELECT JSON_OBJECT(
     users_with_password_equal_username:s_pwd_eq
     users_with_empty_password:s_empty_pwd
     users_with_native_password_plugin:s_native
-    users_with_empty_auth_plugin:s_empty_plugin
-    users_with_super_privilege:s_super
     anonymous_users:s_anon
     admins_with_wildcard_host:s_wildcard
     validate_password:q_validate_password
@@ -3693,6 +3731,54 @@ _sample_error() {
   return 1
 }
 
+_replica_status_rows() {
+  local rs
+  rs=$(query_timeout=10 mysql_session --column-names -e "SHOW ALL SLAVES STATUS\\G" 2>/dev/null) || return 1
+  printf '%s\n' "$rs" | awk '
+    function flush() { if (row) printf "%s\t%s\t=%s\n", lag, ((io == "Yes" && sql == "Yes") ? "true" : "false"), name }
+    /^\*+ [0-9]+\. row \*+$/ { flush(); row = 1; name = ""; lag = "null"; io = ""; sql = ""; next }
+    /^ *(Channel_Name|Connection_name):/ { sub(/^ *[A-Za-z_]+: ?/, ""); name = $0; next }
+    /^ *(Replica|Slave)_IO_Running:/ { io = $2; next }
+    /^ *(Replica|Slave)_SQL_Running:/ { sql = $2; next }
+    /^ *Seconds_Behind_(Source|Master):/ { lag = ($2 ~ /^[0-9]+$/) ? $2 : "null"; next }
+    END { flush() }'
+}
+
+_json_ctl_escape() {
+  local s="$1" out="" c i
+  for ((i = 0; i < ${#s}; i++)); do
+    c="${s:i:1}"
+    case "$c" in
+      $'\t') out+='\t' ;;
+      $'\r') out+='\r' ;;
+      $'\n') out+='\n' ;;
+      $'\b') out+='\b' ;;
+      $'\f') out+='\f' ;;
+      [[:cntrl:]]) printf -v c '\\u%04x' "'$c"; out+="$c" ;;
+      *) out+="$c" ;;
+    esac
+  done
+  printf '%s' "$out"
+}
+
+_replica_json() {
+  local rows row rest name lag run out="" sep=""
+  rows=$(_replica_status_rows) || return 1
+  [ -n "$rows" ] || return 1
+  while IFS= read -r row; do
+    lag="${row%%$'\t'*}"; rest="${row#*$'\t'}"
+    run="${rest%%$'\t'*}"; name="${rest#*$'\t'}"; name="${name#=}"
+    if [ "$REDACT" = "1" ] && [ -n "$name" ]; then
+      name=$(redact_host "$name"); name="ch-${name#host-}"
+    fi
+    name="${name//\\/\\\\}"; name="${name//\"/\\\"}"
+    [[ "$name" != *[[:cntrl:]]* ]] || name=$(_json_ctl_escape "$name")
+    out+="$sep{\"name\":\"$name\",\"lag\":$lag,\"running\":$run}"; sep=","
+  done <<< "$rows"
+  printf '[%s]' "$out"
+}
+
+TS_REPLICA=0
 TS_LAST_UPTIME=0
 SAMPLE_QUERY_TIMEOUT_SEC=10
 write_ndjson_sample() {
@@ -3715,8 +3801,12 @@ write_ndjson_sample() {
 
   innodb_json=$(mysql_query "SELECT $INNODB_SNAPSHOT_SQL;" 2>/dev/null) || innodb_json=null
   [[ "$innodb_json" == \{*\} && "$innodb_json" != *$'\n'* ]] || innodb_json=null
-  printf '{"ts":"%s","uptime":%s,"restart_detected":%s,"status":%s,"innodb":%s}\n' \
-    "$ts" "$uptime" "$restart" "$status_json" "$innodb_json" >> "$file" || return 2
+  local replica_part="" replica_json
+  if [ "$TS_REPLICA" = 1 ] && replica_json=$(_replica_json 2>/dev/null); then
+    replica_part=",\"replica\":$replica_json"
+  fi
+  printf '{"ts":"%s","uptime":%s,"restart_detected":%s,"status":%s,"innodb":%s%s}\n' \
+    "$ts" "$uptime" "$restart" "$status_json" "$innodb_json" "$replica_part" >> "$file" || return 2
   TS_LAST_UPTIME="$uptime"
   _capture_innodb_events "${TS_OUTPUT_DIR:-}" >/dev/null 2>&1 || true
 }
@@ -3784,6 +3874,18 @@ run_timeseries_mode() {
 
   TS_LAST_UPTIME=0
   TS_FINALIZED=0
+  local replica_rows
+  TS_REPLICA=0
+  if replica_rows=$(_replica_status_rows 2>/dev/null); then
+    if [ -n "$replica_rows" ]; then
+      TS_REPLICA=1
+      printf '  %s•%s replica: sampling replication lag (%d channel(s))\n' \
+        "$C_DIM" "$C_RESET" "$(printf '%s\n' "$replica_rows" | grep -c .)" >&2
+    fi
+  else
+    printf '  %s•%s replication lag not sampled: SHOW ALL SLAVES STATUS needs REPLICA MONITOR\n' \
+      "$C_DIM" "$C_RESET" >&2
+  fi
   next_at="$started_at"
   local samples_taken=0 slots_skipped=0
   while [ "$TS_STOP" -eq 0 ]; do
@@ -5421,7 +5523,7 @@ show_server_info() {
   cipher=$(mysql_query "SHOW SESSION STATUS LIKE 'Ssl_cipher'" 2>/dev/null | awk '{print $2}') || cipher=""
   tlsver=$(mysql_query "SHOW SESSION STATUS LIKE 'Ssl_version'" 2>/dev/null | awk '{print $2}') || tlsver=""
   case "$ro" in 1|ON) ro="ON" ;; 0|OFF) ro="OFF" ;; *) ro="?" ;; esac
-  if rs=$(mysql_query "SHOW REPLICA STATUS\\G" 2>/dev/null); then
+  if rs=$(mysql_session --column-names -e "SHOW REPLICA STATUS\\G" 2>/dev/null); then
     src=$(printf '%s\n' "$rs" | sed -nE 's/^ *(Source|Master)_Host: *//p' | head -1)
     lag=$(printf '%s\n' "$rs" | sed -nE 's/^ *Seconds_Behind_(Source|Master): *//p' | head -1)
     if [ -n "$src" ]; then
