@@ -744,6 +744,7 @@ ${B}ENVIRONMENT${N}
     ${G}MYSQL_HOST${N}                  Default host for the connection wizard
                                 ${D}(operator can still override at the prompt)${N}
     ${G}NO_COLOR${N}                    Set to any value to disable ANSI colors
+    ${G}MC_QUERY_TIMEOUT_SEC${N}        Time limit per query in seconds (default 300)
 
 ${B}AT A GLANCE${N}
     ${G}●${N} Read-only — never modifies the server
@@ -854,6 +855,16 @@ hydrate_conn_host_from_defaults() {
   return 0
 }
 
+QUERY_TIMEOUT_SEC=300
+SESSION_LIMIT_OFF=0
+
+_query_timeout_sec() {
+  case "${MC_QUERY_TIMEOUT_SEC:-}" in
+    ''|*[!0-9]*|0) printf '%s' "$QUERY_TIMEOUT_SEC" ;;
+    *) printf '%s' "$MC_QUERY_TIMEOUT_SEC" ;;
+  esac
+}
+
 mysql_session() {
   local remaining connect=10
   local -a cmd=(mysql)
@@ -868,13 +879,16 @@ mysql_session() {
     if command -v gtimeout >/dev/null 2>&1; then cmd=(gtimeout "$remaining" mysql)
     elif command -v timeout >/dev/null 2>&1; then cmd=(timeout "$remaining" mysql)
     fi
-  elif [ -n "${query_timeout:-}" ]; then
-    if command -v gtimeout >/dev/null 2>&1; then cmd=(gtimeout "$query_timeout" mysql)
-    elif command -v timeout >/dev/null 2>&1; then cmd=(timeout "$query_timeout" mysql)
+  else
+    local qt="${query_timeout:-$(( $(_query_timeout_sec) + 30 ))}"
+    if command -v gtimeout >/dev/null 2>&1; then cmd=(gtimeout "$qt" mysql)
+    elif command -v timeout >/dev/null 2>&1; then cmd=(timeout "$qt" mysql)
     fi
   fi
   _build_mysql_arg_array
   _MYSQL_ARGS+=("--connect-timeout=$connect" -A -s -N)
+  [ "${SESSION_LIMIT_OFF:-0}" = 1 ] \
+    || _MYSQL_ARGS+=("--init-command=SET SESSION max_execution_time=$(( $(_query_timeout_sec) * 1000 ))")
   if [ "${escaped_tsv:-0}" = 1 ]; then _MYSQL_ARGS+=(--batch --skip-raw)
   else _MYSQL_ARGS+=(--raw); fi
   "${cmd[@]}" "${_MYSQL_ARGS[@]}" "$@"
@@ -918,9 +932,15 @@ run_capability_probe() {
   @@performance_schema,
   IFNULL(@@version_comment, '');"
   local row
+  SESSION_LIMIT_OFF=0
   if ! row=$(mysql_query "$probe" 2>/dev/null); then
-    echo "mysql_collector: capability probe failed (cannot connect or query)" >&2
-    return 1
+    if row=$(SESSION_LIMIT_OFF=1 mysql_query "$probe" 2>/dev/null); then
+      SESSION_LIMIT_OFF=1
+      echo "mysql_collector: the server refused the session time limit; queries keep only the client deadline" >&2
+    else
+      echo "mysql_collector: capability probe failed (cannot connect or query)" >&2
+      return 1
+    fi
   fi
   parse_capability_row "$row" || return 1
 
@@ -1408,6 +1428,19 @@ write_checks_json() {
   local latest_deadlock_sql="NULL"
   [ -n "$latest_deadlock_raw" ] && latest_deadlock_sql="$(printf "'%s'" "$(sql_escape "$latest_deadlock_raw")")"
 
+  local replica_channels_sql="NULL" rc
+  rc=$(query_timeout=15 mysql_query "SELECT /*+ MAX_EXECUTION_TIME(10000) */ COUNT(*) FROM performance_schema.replication_connection_configuration" 2>/dev/null) || rc=""
+  [[ "$rc" =~ ^[0-9]+$ ]] && replica_channels_sql="$rc"
+
+  local table_encryption_sql="NULL" te
+  te=$(query_timeout=30 mysql_query "SELECT /*+ MAX_EXECUTION_TIME(20000) */ COUNT(*), COALESCE(SUM(ENCRYPTION = 'Y'), 0)
+    FROM information_schema.INNODB_TABLESPACES
+    WHERE SPACE_TYPE IN ('Single', 'General') AND NAME <> 'mysql'
+      AND NAME NOT LIKE 'mysql/%' AND NAME NOT LIKE 'sys/%'" 2>/dev/null) || te=""
+  if [[ "$te" =~ ^([0-9]+)[[:space:]]+([0-9]+)$ ]]; then
+    table_encryption_sql="JSON_OBJECT('tables', ${BASH_REMATCH[1]}, 'encrypted', ${BASH_REMATCH[2]})"
+  fi
+
   local conn_host_sql host_sql
   _host_expressions
 
@@ -1426,7 +1459,9 @@ SELECT JSON_OBJECT(
   'connection_type',    '$conn_type',
   'innodb_stats_on_metadata', @@innodb_stats_on_metadata,
   'innodb',                   $INNODB_SNAPSHOT_SQL,
-  'latest_deadlock_ts',       $latest_deadlock_sql
+  'latest_deadlock_ts',       $latest_deadlock_sql,
+  'replica_channels',         $replica_channels_sql,
+  'table_encryption',         $table_encryption_sql
 );
 SQL
 }
@@ -1564,7 +1599,7 @@ SELECT $HINT JSON_OBJECT(
 );"
 
   local no_pk_list="
-  SELECT a.TABLE_SCHEMA AS database_name, a.TABLE_NAME AS table_name
+  SELECT /*+ NO_MERGE(b) */ a.TABLE_SCHEMA AS database_name, a.TABLE_NAME AS table_name
   FROM information_schema.TABLES a
   LEFT JOIN information_schema.TABLE_CONSTRAINTS b
     ON a.TABLE_SCHEMA = b.TABLE_SCHEMA
@@ -1614,25 +1649,23 @@ SELECT $HINT JSON_OBJECT(
                  LIMIT 200) l));"
 
   local q_unused="
-SELECT $HINT JSON_OBJECT(
-  'count', COUNT(*),
-  'rows', IFNULL(JSON_ARRAYAGG(JSON_OBJECT(
+SELECT $HINT JSON_OBJECT('count', a.c, 'rows', IFNULL(a.r, JSON_ARRAY()))
+FROM (SELECT COUNT(*) AS c, JSON_ARRAYAGG(JSON_OBJECT(
             'table_schema', object_schema, 'table_name', object_name,
-            'index_name', index_name)), JSON_ARRAY()))
-FROM sys.schema_unused_indexes
-WHERE LEFT(index_name, 3) <> 'fk_' AND $sys_obj_filter;"
+            'index_name', index_name)) AS r
+      FROM sys.schema_unused_indexes
+      WHERE LEFT(index_name, 3) <> 'fk_' AND $sys_obj_filter) a;"
 
   local q_duplicate="
-SELECT $HINT JSON_OBJECT(
-  'count', COUNT(*),
-  'rows', IFNULL(JSON_ARRAYAGG(JSON_OBJECT(
+SELECT $HINT JSON_OBJECT('count', a.c, 'rows', IFNULL(a.r, JSON_ARRAY()))
+FROM (SELECT COUNT(*) AS c, JSON_ARRAYAGG(JSON_OBJECT(
             'table_schema', table_schema, 'table_name', table_name,
             'redundant_index_name', redundant_index_name,
             'redundant_index_columns', redundant_index_columns,
             'dominant_index_name', dominant_index_name,
-            'dominant_index_columns', dominant_index_columns)), JSON_ARRAY()))
-FROM sys.schema_redundant_indexes
-WHERE $sys_filter;"
+            'dominant_index_columns', dominant_index_columns)) AS r
+      FROM sys.schema_redundant_indexes
+      WHERE $sys_filter) a;"
 
   local near_idx_list="
   SELECT s.TABLE_SCHEMA AS database_name, s.TABLE_NAME AS table_name,
@@ -1646,12 +1679,11 @@ WHERE $sys_filter;"
   GROUP BY s.TABLE_SCHEMA, s.TABLE_NAME
   HAVING COUNT(DISTINCT s.INDEX_NAME) >= 40"
   local q_near_idx_limit="
-SELECT $HINT JSON_OBJECT(
-  'count', COUNT(*),
-  'rows', IFNULL(JSON_ARRAYAGG(JSON_OBJECT(
+SELECT $HINT JSON_OBJECT('count', a.c, 'rows', IFNULL(a.r, JSON_ARRAY()))
+FROM (SELECT COUNT(*) AS c, JSON_ARRAYAGG(JSON_OBJECT(
             'table_schema', x.database_name, 'table_name', x.table_name,
-            'secondary_indexes', x.secondary_indexes)), JSON_ARRAY()))
-FROM ($near_idx_list) x;"
+            'secondary_indexes', x.secondary_indexes)) AS r
+      FROM ($near_idx_list) x) a;"
 
   local near_col_list="
   SELECT TABLE_SCHEMA AS database_name, TABLE_NAME AS table_name,
@@ -1661,12 +1693,11 @@ FROM ($near_idx_list) x;"
   GROUP BY TABLE_SCHEMA, TABLE_NAME
   HAVING COUNT(*) >= 800"
   local q_near_col_limit="
-SELECT $HINT JSON_OBJECT(
-  'count', COUNT(*),
-  'rows', IFNULL(JSON_ARRAYAGG(JSON_OBJECT(
+SELECT $HINT JSON_OBJECT('count', a.c, 'rows', IFNULL(a.r, JSON_ARRAY()))
+FROM (SELECT COUNT(*) AS c, JSON_ARRAYAGG(JSON_OBJECT(
             'table_schema', x.database_name, 'table_name', x.table_name,
-            'columns', x.columns_count)), JSON_ARRAY()))
-FROM ($near_col_list) x;"
+            'columns', x.columns_count)) AS r
+      FROM ($near_col_list) x) a;"
 
   local q_triggers="
 SELECT $HINT JSON_OBJECT(
@@ -1821,7 +1852,7 @@ SELECT $HINT JSON_OBJECT(
     printf '  %s[%d/%d]%s %s%-58s%s ▸ running…' \
       "$C_DIM" "$idx" "$progress_total" "$C_RESET" "$C_BOLD" "$label" "$C_RESET" >&2
     start_ts=$SECONDS
-    val=$(sql_value_from_query "$sql" "$name")
+    val=$(query_timeout=$((timeout_sec + 30)) sql_value_from_query "$sql" "$name")
     end_ts=$SECONDS
     elapsed=$((end_ts - start_ts))
 
@@ -1975,12 +2006,14 @@ write_security_json() {
     display_host="CASE WHEN host IN ('','%','localhost','127.0.0.1','::1') THEN host ELSE CONCAT('host-',LEFT(SHA2(host,256),12)) END"
     display_mu_host="CASE WHEN mu.host IN ('','%','localhost','127.0.0.1','::1') THEN mu.host ELSE CONCAT('host-',LEFT(SHA2(mu.host,256),12)) END"
   fi
-  _priv_obj() {
-    printf '%s' "JSON_OBJECT('count', COUNT(*), 'users', JSON_ARRAYAGG(JSON_OBJECT('user', mu.user, 'host', $display_mu_host,
+  _priv_sel() {
+    printf '%s' "(SELECT JSON_OBJECT('count', a.c, 'users', a.u) FROM (SELECT COUNT(*) AS c,
+      JSON_ARRAYAGG(JSON_OBJECT('user', mu.user, 'host', $display_mu_host,
       'via', IF(mu.$1 = 'Y', NULL, ($role_closure
         SELECT GROUP_CONCAT(DISTINCT rc.ru ORDER BY rc.ru SEPARATOR ', ')
         FROM rc JOIN mysql.user r ON r.user = rc.ru AND r.host = rc.rh
-        WHERE rc.u = mu.user AND rc.h = mu.host AND r.$1 = 'Y')))))"
+        WHERE rc.u = mu.user AND rc.h = mu.host AND r.$1 = 'Y')))) AS u
+      FROM mysql.user mu WHERE $2) a)"
   }
   local rds_master_filter="(user, host) NOT IN ($role_closure SELECT rc.u, rc.h FROM rc WHERE rc.ru = 'rds_superuser_role')"
   case "${CONN_HOST:-}|${VERSION_COMMENT:-}" in
@@ -2003,12 +2036,6 @@ FROM (SELECT COUNT(*) AS cnt FROM ({SUBQUERY}) c) summary;"
       AND plugin NOT IN ('auth_socket','unix_socket') AND $cred_filter"
   local s_native="SELECT user, host FROM mysql.user
     WHERE plugin = 'mysql_native_password' AND $cred_filter"
-  local s_empty_plugin="SELECT user, host FROM mysql.user
-    WHERE plugin = '' AND $cred_filter"
-  local s_super
-  s_super="SELECT user, host FROM mysql.user
-    WHERE $(_has_priv Super_priv) AND account_locked = 'N' AND $user_filter"
-  [ -z "${IGNORE_USERS_CSV:-}" ] && s_super="$s_super AND $rds_master_filter"
   local dyn_privs="'BINLOG_ADMIN','REPLICATION_SLAVE_ADMIN','GROUP_REPLICATION_ADMIN',
                    'CONNECTION_ADMIN','SET_USER_ID','SYSTEM_VARIABLES_ADMIN','BACKUP_ADMIN',
                    'SET_ANY_DEFINER','ALLOW_NONEXISTENT_DEFINER','ROLE_ADMIN','SYSTEM_USER',
@@ -2125,16 +2152,16 @@ SELECT JSON_OBJECT(
   local q_priv_audit
   q_priv_audit="
 SELECT JSON_OBJECT(
-  'non_admin_file_priv',         (SELECT $(_priv_obj File_priv) FROM mysql.user mu WHERE $(_has_priv File_priv) AND $na),
-  'non_admin_process_priv',      (SELECT $(_priv_obj Process_priv) FROM mysql.user mu WHERE $(_has_priv Process_priv) AND $na
-                                    AND CONCAT(mu.user, '@', mu.host) <> CURRENT_USER()),
-  'non_admin_shutdown_priv',     (SELECT $(_priv_obj Shutdown_priv) FROM mysql.user mu WHERE $(_has_priv Shutdown_priv) AND $na),
-  'non_admin_create_user_priv',  (SELECT $(_priv_obj Create_user_priv) FROM mysql.user mu WHERE $(_has_priv Create_user_priv) AND $na),
-  'non_admin_grant_priv',        (SELECT $(_priv_obj Grant_priv) FROM mysql.user mu WHERE $(_has_priv Grant_priv) AND $na),
-  'non_admin_repl_slave_priv',   (SELECT $(_priv_obj Repl_slave_priv) FROM mysql.user mu WHERE $(_has_priv Repl_slave_priv) AND $na
-                                    AND $repl_other),
-  'non_admin_super_priv',        (SELECT $(_priv_obj Super_priv) FROM mysql.user mu WHERE $(_has_priv Super_priv) AND $na),
-  'non_admin_full_admin',        (SELECT $(_priv_obj Super_priv) FROM mysql.user mu WHERE $full_admin AND $non_admin_filter));"
+  'non_admin_file_priv',         $(_priv_sel File_priv "$(_has_priv File_priv) AND $na"),
+  'non_admin_process_priv',      $(_priv_sel Process_priv "$(_has_priv Process_priv) AND $na
+                                    AND CONCAT(mu.user, '@', mu.host) <> CURRENT_USER()"),
+  'non_admin_shutdown_priv',     $(_priv_sel Shutdown_priv "$(_has_priv Shutdown_priv) AND $na"),
+  'non_admin_create_user_priv',  $(_priv_sel Create_user_priv "$(_has_priv Create_user_priv) AND $na"),
+  'non_admin_grant_priv',        $(_priv_sel Grant_priv "$(_has_priv Grant_priv) AND $na"),
+  'non_admin_repl_slave_priv',   $(_priv_sel Repl_slave_priv "$(_has_priv Repl_slave_priv) AND $na
+                                    AND $repl_other"),
+  'non_admin_super_priv',        $(_priv_sel Super_priv "$(_has_priv Super_priv) AND $na"),
+  'non_admin_full_admin',        $(_priv_sel Super_priv "$full_admin AND $non_admin_filter"));"
 
   local q_password_policy="
 SELECT JSON_OBJECT(
@@ -2170,8 +2197,6 @@ SELECT JSON_OBJECT(
     users_with_password_equal_username:s_pwd_eq
     users_with_empty_password:s_empty_pwd
     users_with_native_password_plugin:s_native
-    users_with_empty_auth_plugin:s_empty_plugin
-    users_with_super_privilege:s_super
     users_with_dynamic_admin_privs:s_dynamic
     anonymous_users:s_anon
     admins_with_wildcard_host:s_wildcard
@@ -3688,6 +3713,36 @@ _sample_error() {
   return 1
 }
 
+_replica_status_rows() {
+  local stmt="SHOW REPLICA STATUS" rs
+  version_lt "$SERVER_VERSION" "8.0.22" && stmt="SHOW SLAVE STATUS"
+  rs=$(query_timeout=10 mysql_session --column-names -e "${stmt}\\G" 2>/dev/null) || return 1
+  printf '%s\n' "$rs" | awk '
+    function flush() { if (row) printf "=%s\t%s\t%s\n", name, lag, ((io == "Yes" && sql == "Yes") ? "true" : "false") }
+    /^\*+ [0-9]+\. row \*+$/ { flush(); row = 1; name = ""; lag = "null"; io = ""; sql = ""; next }
+    /^ *(Channel_Name|Connection_name):/ { sub(/^ *[A-Za-z_]+: ?/, ""); name = $0; next }
+    /^ *(Replica|Slave)_IO_Running:/ { io = $2; next }
+    /^ *(Replica|Slave)_SQL_Running:/ { sql = $2; next }
+    /^ *Seconds_Behind_(Source|Master):/ { lag = ($2 ~ /^[0-9]+$/) ? $2 : "null"; next }
+    END { flush() }'
+}
+
+_replica_json() {
+  local rows name lag run out="" sep=""
+  rows=$(_replica_status_rows) || return 1
+  [ -n "$rows" ] || return 1
+  while IFS=$'\t' read -r name lag run; do
+    name="${name#=}"
+    if [ "$REDACT" = "1" ] && [ -n "$name" ]; then
+      name=$(redact_host "$name"); name="ch-${name#host-}"
+    fi
+    name="${name//\\/\\\\}"; name="${name//\"/\\\"}"
+    out+="$sep{\"name\":\"$name\",\"lag\":$lag,\"running\":$run}"; sep=","
+  done <<< "$rows"
+  printf '[%s]' "$out"
+}
+
+TS_REPLICA=0
 TS_LAST_UPTIME=0
 SAMPLE_QUERY_TIMEOUT_SEC=10
 write_ndjson_sample() {
@@ -3710,8 +3765,12 @@ write_ndjson_sample() {
 
   innodb_json=$(mysql_query "SELECT $INNODB_SNAPSHOT_SQL;" 2>/dev/null) || innodb_json=null
   [[ "$innodb_json" == \{*\} && "$innodb_json" != *$'\n'* ]] || innodb_json=null
-  printf '{"ts":"%s","uptime":%s,"restart_detected":%s,"status":%s,"innodb":%s}\n' \
-    "$ts" "$uptime" "$restart" "$status_json" "$innodb_json" >> "$file" || return 2
+  local replica_part="" replica_json
+  if [ "$TS_REPLICA" = 1 ] && replica_json=$(_replica_json 2>/dev/null); then
+    replica_part=",\"replica\":$replica_json"
+  fi
+  printf '{"ts":"%s","uptime":%s,"restart_detected":%s,"status":%s,"innodb":%s%s}\n' \
+    "$ts" "$uptime" "$restart" "$status_json" "$innodb_json" "$replica_part" >> "$file" || return 2
   TS_LAST_UPTIME="$uptime"
   _capture_innodb_events "${TS_OUTPUT_DIR:-}" >/dev/null 2>&1 || true
 }
@@ -3779,6 +3838,18 @@ run_timeseries_mode() {
 
   TS_LAST_UPTIME=0
   TS_FINALIZED=0
+  local replica_rows
+  TS_REPLICA=0
+  if replica_rows=$(_replica_status_rows 2>/dev/null); then
+    if [ -n "$replica_rows" ]; then
+      TS_REPLICA=1
+      printf '  %s•%s replica: sampling replication lag (%d channel(s))\n' \
+        "$C_DIM" "$C_RESET" "$(printf '%s\n' "$replica_rows" | grep -c .)" >&2
+    fi
+  else
+    printf '  %s•%s replication lag not sampled: SHOW REPLICA STATUS needs REPLICATION CLIENT\n' \
+      "$C_DIM" "$C_RESET" >&2
+  fi
   next_at="$started_at"
   local samples_taken=0 slots_skipped=0
   while [ "$TS_STOP" -eq 0 ]; do
@@ -5416,7 +5487,9 @@ show_server_info() {
   cipher=$(mysql_query "SHOW SESSION STATUS LIKE 'Ssl_cipher'" 2>/dev/null | awk '{print $2}') || cipher=""
   tlsver=$(mysql_query "SHOW SESSION STATUS LIKE 'Ssl_version'" 2>/dev/null | awk '{print $2}') || tlsver=""
   case "$ro" in 1|ON) ro="ON" ;; 0|OFF) ro="OFF" ;; *) ro="?" ;; esac
-  if rs=$(mysql_query "SHOW REPLICA STATUS\\G" 2>/dev/null); then
+  local rs_stmt="SHOW REPLICA STATUS"
+  version_lt "$SERVER_VERSION" "8.0.22" && rs_stmt="SHOW SLAVE STATUS"
+  if rs=$(mysql_session --column-names -e "${rs_stmt}\\G" 2>/dev/null); then
     src=$(printf '%s\n' "$rs" | sed -nE 's/^ *(Source|Master)_Host: *//p' | head -1)
     lag=$(printf '%s\n' "$rs" | sed -nE 's/^ *Seconds_Behind_(Source|Master): *//p' | head -1)
     if [ -n "$src" ]; then

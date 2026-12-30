@@ -109,6 +109,11 @@ file in the bundle is plain JSON, so you can open it and see exactly what you
 share. Time-series samples are gzipped (`.ndjson.gz`): `gzip -dc` shows one
 JSON record per line.
 
+Every query has a time limit: 300 s by default, and the schema audit uses its
+own (120 s by default, set when the audit starts). The server stops a
+statement that runs longer, so a slow read does not keep running on the
+server. Set `MC_QUERY_TIMEOUT_SEC` to change the 300 s.
+
 ### Snapshot and time series (always)
 
 - `SHOW GLOBAL STATUS` counters (once, or once per sample) and all global
@@ -117,9 +122,14 @@ JSON record per line.
 - InnoDB internals, in the snapshot and in every sample: history list length,
   active transactions, buffer pool young / not-young rates and the deadlock
   counter.
+- Counts only: the replication channels configured on the server, and the
+  user InnoDB tablespaces with how many of them are encrypted.
 - The latest deadlocks and foreign-key errors from `SHOW ENGINE INNODB STATUS`,
   with lock, table and index names, plus SQL text, client host/user and row
   data. `--redact` removes the last three.
+- On a replica, in every time-series sample: each replication channel's name,
+  `Seconds_Behind_Master` and whether its IO and SQL threads run (needs the optional
+  `REPLICA MONITOR` grant below). `--redact` hashes channel names.
 - At the end of a time-series run, the top queries (below).
 
 ### Top queries (time series and schema audit, when `performance_schema` is on)
@@ -146,8 +156,6 @@ readable; `--ignore-users=` changes the list.
 | `users_with_password_equal_username` | Password equal to the user name |
 | `users_with_empty_password` | Empty password (socket-auth and anonymous accounts excluded) |
 | `users_with_native_password_plugin` | Accounts on `mysql_native_password` |
-| `users_with_empty_auth_plugin` | Accounts with no authentication plugin |
-| `users_with_super_privilege` | Accounts holding `SUPER`, directly or through a role |
 | `anonymous_users` | Accounts with an empty user name |
 | `admins_with_wildcard_host` | Accounts holding `SUPER`, directly or through a role, that can connect from any host (`%`); when `mysql.global_priv` is readable, also `CONNECTION ADMIN`, `BINLOG ADMIN` and the other admin privileges |
 | `remote_users_ssl` | Remote accounts that do not require TLS |
@@ -189,7 +197,9 @@ Create a dedicated user:
 ```sql
 CREATE USER 'collector'@'%' IDENTIFIED BY 'choose-a-strong-password';
 GRANT PROCESS, SELECT ON *.* TO 'collector'@'%';
--- Optional, shows primary / replica role in [4] Server info:
+-- Optional, shows primary / replica role in [4] Server info, lets the
+-- report check relay log encryption on a replica without performance_schema
+-- and lets a time-series run chart replication lag on a replica:
 GRANT REPLICA MONITOR ON *.* TO 'collector'@'%';
 ```
 
@@ -216,11 +226,12 @@ the admin user usually has all of these already.
 | `--redact` | Hash the server host name, the connection host and the security audit's account hosts in JSON, file and folder names, and strip SQL text, client host/user and row data from deadlock and foreign-key captures |
 | `--attach=PID-OR-DIR` | Return to a running sampler or a saved session |
 
-Environment: `MYSQL_PWD`, `MYSQL_HOST`, `NO_COLOR`.
+Environment: `MYSQL_PWD`, `MYSQL_HOST`, `NO_COLOR`, `MC_QUERY_TIMEOUT_SEC`.
 
 ## Safety
 
-- Read-only: only `SELECT`, `SHOW` and status queries.
+- Read-only: only `SELECT`, `SHOW` and status queries; each session sets only
+  its own character set and `max_statement_time`.
 - Audits never run on their own.
 - `--redact` hashes the server host name (`hostname`, `report_host` and
   where it appears in other variable values), the connection host and the
