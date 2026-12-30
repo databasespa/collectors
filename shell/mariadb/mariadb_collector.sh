@@ -1991,6 +1991,19 @@ write_security_json() {
   user_filter="$user_filter AND is_role = 'N'"
   cred_filter="$cred_filter AND is_role = 'N'"
 
+  local lock_filter="1=1" admin_bits_filter="0=1"
+  if mysql_query "SELECT 1 FROM mysql.global_priv LIMIT 1" >/dev/null 2>&1; then
+    lock_filter="(user, host) NOT IN (SELECT gp.User, gp.Host FROM mysql.global_priv gp
+      WHERE JSON_EXTRACT(gp.Priv, '\$.account_locked') = true)"
+    _admin_bits() {
+      local a="CAST(JSON_VALUE($1.Priv, '\$.access') AS UNSIGNED)"
+      printf '((%s DIV 32768) MOD 2 = 1 OR (%s DIV 1073741824) MOD 256 > 0)' "$a" "$a"
+    }
+    admin_bits_filter="(user, host) IN (SELECT gp.User, gp.Host FROM mysql.global_priv gp
+        WHERE $(_admin_bits gp))"
+  fi
+  cred_filter="$cred_filter AND $lock_filter"
+
   local role_closure="WITH RECURSIVE rc (u, h, r) AS (
       SELECT User, Host, Role FROM mysql.roles_mapping
       UNION
@@ -2042,12 +2055,19 @@ FROM (SELECT COUNT(*) AS cnt FROM ({SUBQUERY}) c) summary;"
     WHERE plugin = '' AND $cred_filter"
   local s_super
   s_super="SELECT user, host FROM mysql.user
-    WHERE $(_has_priv Super_priv) AND $user_filter AND $sys_acct_filter"
+    WHERE $(_has_priv Super_priv) AND $user_filter AND $sys_acct_filter AND $lock_filter"
   [ -z "${IGNORE_USERS_CSV:-}" ] && s_super="$s_super AND $rds_master_filter"
-  local s_anon="SELECT user, host FROM mysql.user WHERE user = ''"
+  local s_anon="SELECT user, host FROM mysql.user WHERE user = '' AND $lock_filter"
   local s_wildcard
+  local admin_via_role="0=1"
+  [ "$admin_bits_filter" != "0=1" ] && admin_via_role="((user, host) IN ($role_closure
+        SELECT rc.u, rc.h FROM rc JOIN mysql.global_priv g ON g.User = rc.r AND g.Host = ''
+        WHERE $(_admin_bits g))
+      OR EXISTS (SELECT 1 FROM mysql.global_priv g
+        WHERE g.User = 'PUBLIC' AND g.Host = '' AND $(_admin_bits g)))"
   s_wildcard="SELECT user, host FROM mysql.user
-    WHERE host = '%' AND $(_has_priv Super_priv) AND $cred_filter"
+    WHERE host = '%' AND ($(_has_priv Super_priv) OR $admin_bits_filter OR $admin_via_role)
+      AND $cred_filter"
 
   local q_validate_password="
 SELECT JSON_OBJECT(
@@ -2093,19 +2113,41 @@ SELECT JSON_OBJECT(
   'skip_show_database',      (SELECT VARIABLE_VALUE FROM information_schema.GLOBAL_VARIABLES WHERE VARIABLE_NAME='skip_show_database'),
   'sql_mode',                (SELECT VARIABLE_VALUE FROM information_schema.GLOBAL_VARIABLES WHERE VARIABLE_NAME='sql_mode'));"
 
-  local non_admin_filter="user NOT IN ('root','rdsadmin','rdsrepladmin','cloudsqladmin','mariadb.sys') AND user <> '' AND $sys_acct_filter AND is_role = 'N' AND $rds_master_filter"
-  [ -n "${IGNORE_USERS_CSV:-}" ] && non_admin_filter="$user_filter AND user <> ''"
+  local non_admin_filter="user NOT IN ('root','rdsadmin','rdsrepladmin','cloudsqladmin','mariadb.sys') AND user <> '' AND $sys_acct_filter AND is_role = 'N' AND $lock_filter AND $rds_master_filter"
+  [ -n "${IGNORE_USERS_CSV:-}" ] && non_admin_filter="$user_filter AND user <> '' AND $lock_filter"
+  local full_admin repl_other
+  full_admin="($(_has_priv File_priv) AND $(_has_priv Process_priv) AND $(_has_priv Shutdown_priv)
+    AND $(_has_priv Create_user_priv) AND $(_has_priv Grant_priv) AND $(_has_priv Repl_slave_priv)
+    AND $(_has_priv Super_priv))"
+  local na="$non_admin_filter AND NOT $full_admin"
+  local other_cols="Select_priv Insert_priv Update_priv Delete_priv Create_priv Drop_priv Reload_priv
+    Shutdown_priv Process_priv File_priv Grant_priv References_priv Index_priv Alter_priv Show_db_priv
+    Super_priv Create_tmp_table_priv Lock_tables_priv Execute_priv Create_view_priv Show_view_priv
+    Create_routine_priv Alter_routine_priv Create_user_priv Event_priv Trigger_priv
+    Create_tablespace_priv Delete_history_priv"
+  _any_priv() {
+    local c out=""
+    for c in $other_cols; do out+="${out:+ OR }$1$c = 'Y'"; done
+    printf '(%s)' "$out"
+  }
+  repl_other="($(_any_priv '') OR (user, host) IN ($role_closure
+      SELECT rc.u, rc.h FROM rc JOIN mysql.user r ON r.user = rc.r AND r.is_role = 'Y'
+      WHERE $(_any_priv r.))
+    OR EXISTS (SELECT 1 FROM mysql.user p WHERE p.user = 'PUBLIC' AND p.is_role = 'Y' AND $(_any_priv p.))
+    OR $admin_bits_filter OR $admin_via_role)"
   local q_priv_audit
   q_priv_audit="
 SELECT JSON_OBJECT(
-  'non_admin_file_priv',         (SELECT $(_priv_obj File_priv) FROM mysql.user mu WHERE $(_has_priv File_priv) AND $non_admin_filter),
-  'non_admin_process_priv',      (SELECT $(_priv_obj Process_priv) FROM mysql.user mu WHERE $(_has_priv Process_priv) AND $non_admin_filter
+  'non_admin_file_priv',         (SELECT $(_priv_obj File_priv) FROM mysql.user mu WHERE $(_has_priv File_priv) AND $na),
+  'non_admin_process_priv',      (SELECT $(_priv_obj Process_priv) FROM mysql.user mu WHERE $(_has_priv Process_priv) AND $na
                                     AND CONCAT(mu.user, '@', mu.host) <> CURRENT_USER()),
-  'non_admin_shutdown_priv',     (SELECT $(_priv_obj Shutdown_priv) FROM mysql.user mu WHERE $(_has_priv Shutdown_priv) AND $non_admin_filter),
-  'non_admin_create_user_priv',  (SELECT $(_priv_obj Create_user_priv) FROM mysql.user mu WHERE $(_has_priv Create_user_priv) AND $non_admin_filter),
-  'non_admin_grant_priv',        (SELECT $(_priv_obj Grant_priv) FROM mysql.user mu WHERE $(_has_priv Grant_priv) AND $non_admin_filter),
-  'non_admin_repl_slave_priv',   (SELECT $(_priv_obj Repl_slave_priv) FROM mysql.user mu WHERE $(_has_priv Repl_slave_priv) AND $non_admin_filter),
-  'non_admin_super_priv',        (SELECT $(_priv_obj Super_priv) FROM mysql.user mu WHERE $(_has_priv Super_priv) AND $non_admin_filter));"
+  'non_admin_shutdown_priv',     (SELECT $(_priv_obj Shutdown_priv) FROM mysql.user mu WHERE $(_has_priv Shutdown_priv) AND $na),
+  'non_admin_create_user_priv',  (SELECT $(_priv_obj Create_user_priv) FROM mysql.user mu WHERE $(_has_priv Create_user_priv) AND $na),
+  'non_admin_grant_priv',        (SELECT $(_priv_obj Grant_priv) FROM mysql.user mu WHERE $(_has_priv Grant_priv) AND $na),
+  'non_admin_repl_slave_priv',   (SELECT $(_priv_obj Repl_slave_priv) FROM mysql.user mu WHERE $(_has_priv Repl_slave_priv) AND $na
+                                    AND $repl_other),
+  'non_admin_super_priv',        (SELECT $(_priv_obj Super_priv) FROM mysql.user mu WHERE $(_has_priv Super_priv) AND $na),
+  'non_admin_full_admin',        (SELECT $(_priv_obj Super_priv) FROM mysql.user mu WHERE $full_admin AND $non_admin_filter));"
 
   local q_password_policy="
 SELECT JSON_OBJECT(

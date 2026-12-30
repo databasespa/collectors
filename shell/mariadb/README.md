@@ -138,7 +138,8 @@ Each account check returns a count and up to 50 `user@host` names
 (`remote_users_ssl` returns the count only);
 `priv_audit` lists every account it finds. Passwords and password hashes are
 never copied out: the comparisons run on the server. Built-in service
-accounts are left out; `--ignore-users=` changes the list.
+accounts are left out, and locked accounts too when `mysql.global_priv` is
+readable; `--ignore-users=` changes the list.
 
 | Check | What it looks for |
 |---|---|
@@ -148,9 +149,9 @@ accounts are left out; `--ignore-users=` changes the list.
 | `users_with_empty_auth_plugin` | Accounts with no authentication plugin |
 | `users_with_super_privilege` | Accounts holding `SUPER`, directly or through a role |
 | `anonymous_users` | Accounts with an empty user name |
-| `admins_with_wildcard_host` | Accounts holding `SUPER` that can connect from any host (`%`) |
+| `admins_with_wildcard_host` | Accounts holding `SUPER`, directly or through a role, that can connect from any host (`%`); when `mysql.global_priv` is readable, also `CONNECTION ADMIN`, `BINLOG ADMIN` and the other admin privileges |
 | `remote_users_ssl` | Remote accounts that do not require TLS |
-| `priv_audit` | Non-admin accounts holding `FILE`, `PROCESS`, `SHUTDOWN`, `CREATE USER`, `GRANT OPTION`, `REPLICATION SLAVE` or `SUPER`, each with the role it comes from |
+| `priv_audit` | Non-admin accounts holding `FILE`, `PROCESS`, `SHUTDOWN`, `CREATE USER`, `GRANT OPTION`, `REPLICATION SLAVE` or `SUPER`, each with the role it comes from. Accounts holding all seven are listed once as full admins; for them, the role shown is the one granting `SUPER`. `REPLICATION SLAVE` lists only accounts that also hold another global privilege besides `BINLOG MONITOR` (`REPLICATION CLIENT`), so a dedicated replication account is not listed. |
 | `validate_password`, `password_policy`, `failed_login_protection` | Password validation plugins (`simple_password_check`, `cracklib_password_check`) and their settings, password expiry and reuse (`password_reuse_check`), `max_password_errors` |
 | `ssl_enforcement`, `tls_config` | `require_secure_transport` and `tls_version` |
 | `risky_globals`, `config_audit` | `local_infile`, `secure_file_priv`, `skip_grant_tables`, `general_log`, a `test` schema, `bind_address` and similar settings |
@@ -196,7 +197,7 @@ GRANT REPLICA MONITOR ON *.* TO 'collector'@'%';
 |---|---|
 | Snapshot and time series | `PROCESS` |
 | Schema audit | `SELECT` on `*.*`, `sys.*`, `performance_schema.*` |
-| Security audit | `SELECT` on `mysql.user`, `mysql.roles_mapping` |
+| Security audit | `SELECT` on `mysql.user`, `mysql.roles_mapping`; optional `mysql.global_priv` (skips locked accounts, finds admin privileges such as `CONNECTION ADMIN`) |
 
 Restrict `'%'` to your bastion or application subnet where possible. On DBaaS
 the admin user usually has all of these already.
