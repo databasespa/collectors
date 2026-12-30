@@ -859,10 +859,11 @@ QUERY_TIMEOUT_SEC=300
 SESSION_LIMIT_OFF=0
 
 _query_timeout_sec() {
-  case "${MC_QUERY_TIMEOUT_SEC:-}" in
-    ''|*[!0-9]*|0) printf '%s' "$QUERY_TIMEOUT_SEC" ;;
-    *) printf '%s' "$MC_QUERY_TIMEOUT_SEC" ;;
-  esac
+  if [[ "${MC_QUERY_TIMEOUT_SEC:-}" =~ ^[1-9][0-9]{0,5}$ ]]; then
+    printf '%s' "$MC_QUERY_TIMEOUT_SEC"
+  else
+    printf '%s' "$QUERY_TIMEOUT_SEC"
+  fi
 }
 
 mysql_session() {
@@ -936,7 +937,11 @@ run_capability_probe() {
   if ! row=$(mysql_query "$probe" 2>/dev/null); then
     if row=$(SESSION_LIMIT_OFF=1 mysql_query "$probe" 2>/dev/null); then
       SESSION_LIMIT_OFF=1
-      echo "mysql_collector: the server refused the session time limit; queries keep only the client deadline" >&2
+      if command -v gtimeout >/dev/null 2>&1 || command -v timeout >/dev/null 2>&1; then
+        echo "mysql_collector: the server refused the session time limit; queries keep only the client deadline" >&2
+      else
+        echo "mysql_collector: the server refused the session time limit; queries run without a time limit (no timeout or gtimeout found)" >&2
+      fi
     else
       echo "mysql_collector: capability probe failed (cannot connect or query)" >&2
       return 1
@@ -3718,7 +3723,7 @@ _replica_status_rows() {
   version_lt "$SERVER_VERSION" "8.0.22" && stmt="SHOW SLAVE STATUS"
   rs=$(query_timeout=10 mysql_session --column-names -e "${stmt}\\G" 2>/dev/null) || return 1
   printf '%s\n' "$rs" | awk '
-    function flush() { if (row) printf "=%s\t%s\t%s\n", name, lag, ((io == "Yes" && sql == "Yes") ? "true" : "false") }
+    function flush() { if (row) printf "%s\t%s\t=%s\n", lag, ((io == "Yes" && sql == "Yes") ? "true" : "false"), name }
     /^\*+ [0-9]+\. row \*+$/ { flush(); row = 1; name = ""; lag = "null"; io = ""; sql = ""; next }
     /^ *(Channel_Name|Connection_name):/ { sub(/^ *[A-Za-z_]+: ?/, ""); name = $0; next }
     /^ *(Replica|Slave)_IO_Running:/ { io = $2; next }
@@ -3727,16 +3732,35 @@ _replica_status_rows() {
     END { flush() }'
 }
 
+_json_ctl_escape() {
+  local s="$1" out="" c i
+  for ((i = 0; i < ${#s}; i++)); do
+    c="${s:i:1}"
+    case "$c" in
+      $'\t') out+='\t' ;;
+      $'\r') out+='\r' ;;
+      $'\n') out+='\n' ;;
+      $'\b') out+='\b' ;;
+      $'\f') out+='\f' ;;
+      [[:cntrl:]]) printf -v c '\\u%04x' "'$c"; out+="$c" ;;
+      *) out+="$c" ;;
+    esac
+  done
+  printf '%s' "$out"
+}
+
 _replica_json() {
-  local rows name lag run out="" sep=""
+  local rows row rest name lag run out="" sep=""
   rows=$(_replica_status_rows) || return 1
   [ -n "$rows" ] || return 1
-  while IFS=$'\t' read -r name lag run; do
-    name="${name#=}"
+  while IFS= read -r row; do
+    lag="${row%%$'\t'*}"; rest="${row#*$'\t'}"
+    run="${rest%%$'\t'*}"; name="${rest#*$'\t'}"; name="${name#=}"
     if [ "$REDACT" = "1" ] && [ -n "$name" ]; then
       name=$(redact_host "$name"); name="ch-${name#host-}"
     fi
     name="${name//\\/\\\\}"; name="${name//\"/\\\"}"
+    [[ "$name" != *[[:cntrl:]]* ]] || name=$(_json_ctl_escape "$name")
     out+="$sep{\"name\":\"$name\",\"lag\":$lag,\"running\":$run}"; sep=","
   done <<< "$rows"
   printf '[%s]' "$out"

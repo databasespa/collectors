@@ -111,7 +111,8 @@ JSON record per line.
 Every query has a time limit: 300 s by default, and the schema audit uses its
 own (120 s by default, set when the audit starts). The server stops a `SELECT`
 that runs longer, so a slow read does not keep running on the server; the
-client stops waiting for any other statement 30 s after the limit. Set
+client stops waiting for any other statement 30 s after the limit (when
+`timeout` or `gtimeout` is installed). Set
 `MC_QUERY_TIMEOUT_SEC` to change the 300 s.
 
 ### Snapshot and time series (always)
