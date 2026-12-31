@@ -42,7 +42,7 @@ read -rs -p 'Password: ' MDB_PWD; echo; export MDB_PWD
 ./mongodb_collector.sh --mode=security --uri-file=~/.mdb_uri
 ./mongodb_collector.sh --mode=schema   --uri-file=~/.mdb_uri
 
-# Hash host names in every bundle before sharing it
+# Hash host and replica-set names in every bundle before sharing it
 ./mongodb_collector.sh --mode=oneshot --redact --uri-file=~/.mdb_uri
 ```
 
@@ -58,7 +58,7 @@ Run `./mongodb_collector.sh --help` for every option.
 | `pair` | Snapshot 1 now and snapshot 2 after a wait (default 24 h, 1 min to 7 days). Rates come from the difference between the two. A detached process takes snapshot 2, so you can quit after it starts. |
 | `timeseries` | Samples `serverStatus` at a fixed interval (default 60 s, 20 s to 10 min) in a detached runner, so closing the terminal or losing SSH does not stop it. Each sample also records the oplog window. |
 | `security` | Security audit: authorization, users and roles, bind addresses, TLS. |
-| `schema` | Schema audit: databases, collections, indexes and unused indexes. |
+| `schema` | Schema audit: the 10 largest databases with their largest collections, unused indexes and collections near the index limit; redundant and duplicate indexes in every database, up to `--schema-max-collections` collections (`schema_limits` in `schema.json` says how many were checked). Views and `system.*` collections are left out of every count and size, except `system.buckets.*`, which holds a time-series collection's data. |
 
 Ctrl-C (or `[8]` in the menu) stops a time-series and writes its bundle.
 `./mongodb_collector.sh --attach=<PID>` opens the menu for a running
@@ -129,8 +129,8 @@ use admin
 db.createRole({
   role: "hcCollector",
   privileges: [
-    { resource: { db: "", collection: "" }, actions: ["listCollections"] },
-    { resource: { db: "admin", collection: "" }, actions: ["viewUser", "viewRole"] }
+    { resource: { cluster: true }, actions: ["viewUser"] },
+    { resource: { db: "", collection: "" }, actions: ["listCollections", "viewRole"] }
   ],
   roles: [{ role: "clusterMonitor", db: "admin" }]
 })
@@ -141,17 +141,21 @@ db.createUser({ user: "hccollector", pwd: passwordPrompt(), roles: ["hcCollector
 |---|---|
 | `clusterMonitor` | `serverStatus`, `hello`, `getCmdLineOpts`, `getParameter`, `hostInfo`, `replSetGetStatus`, `replSetGetConfig`, oplog window, `listDatabases`, `dbStats`, `collStats`, `$indexStats` |
 | `listCollections` on all databases | Schema audit: per-collection lists |
-| `viewUser`, `viewRole` on `admin` | Security audit: users and custom roles |
+| `viewUser` on the cluster | Security audit: users of every database |
+| `viewRole` on all databases | Security audit: custom roles of every database |
 
 A missing privilege never stops the collector: the affected check is recorded
-as an error and the rest is collected.
+as an error and the rest is collected. At the end, the collector names the
+commands the user may not run, and the bundle's manifest records them. With
+`viewUser` and `viewRole` on `admin` only, the security audit covers the
+`admin` database only.
 
 ## Options
 
 | Option | Purpose |
 |---|---|
 | `--uri=URI`, `--uri-file=PATH` | Connection string (`mongodb://` or `mongodb+srv://`), or a `chmod 600` file holding it |
-| `--host`, `--port`, `--user`, `--auth-db`, `--auth-mech`, `--replica-set` | Connection by parts (default `127.0.0.1:27017`, auth database `admin`) |
+| `--host`, `--port`, `--user`, `--auth-db`, `--auth-mech`, `--replica-set` | Connection by parts (default `127.0.0.1:27017`, auth database `admin`); for X.509 use `--uri` with `tlsCertificateKeyFile=PATH` |
 | `--tls`, `--tls-ca-file=PATH`, `--tls-allow-invalid` | TLS |
 | `--mode=oneshot\|pair\|timeseries\|security\|schema` | Skip the menu |
 | `--interval=SPEC`, `--duration=SPEC` | Time-series interval and run time; for pair, the wait between snapshots |
@@ -159,7 +163,7 @@ as an error and the rest is collected.
 | `--attach=PID` | Open the menu for a running time-series or a waiting pair |
 | `--output-dir=PATH` | Where bundles are written (default: current directory) |
 | `--ignore-users=CSV` | Users left out of the security audit |
-| `--redact` | Replace every host name with `host-<salted sha256 prefix>` in all bundle files and names (not user, database or collection names, nor paths) |
+| `--redact` | Replace every host name with `host-<salted sha256 prefix>` and every replica-set name with `rs-<salted sha256 prefix>` in all bundle files and names; the files inside the archive are recorded as owned by `root` (the `.tar.gz` file itself stays yours; user, database and collection names and paths stay) |
 | `--js-timeout=TIME` | Stop any one collection step after TIME (default `30m`) |
 | `--schema-max-collections=N` | Schema audit: at most N collections per pass (default 2000) |
 | `--skip-missing-tools` | Continue without the optional OS tools in non-interactive runs |
@@ -176,5 +180,5 @@ wizard. Environment: `MDB_PWD`, `MONGOSH` (path to `mongosh`), `NO_COLOR`.
   the process list, so prefer `--uri-file` or `--user` with `MDB_PWD` or the
   prompt.
 - Audits never run on their own.
-- `--redact` removes host names before you share a bundle. User, database
-  and collection names and file paths stay as they are.
+- `--redact` removes host and replica-set names before you share a bundle.
+  User, database and collection names and file paths stay as they are.

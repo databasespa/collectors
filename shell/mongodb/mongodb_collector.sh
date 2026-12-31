@@ -4,6 +4,7 @@ if [ "${BASH_VERSINFO:-0}" -lt 4 ] 2>/dev/null; then
   return 1 2>/dev/null || exit 1
 fi
 set -uo pipefail
+umask 077
 
 COLLECTOR_VERSION="1.0.0"
 MC_KIND="mongodb"
@@ -50,6 +51,10 @@ TS_STOP=0
 TS_BUNDLES=""
 
 OS_TOOLS_PRESENT=()
+OS_REMOTE=0
+MEMBER_NAME=""
+AUTH_DB=""
+SYS_BLOCK=/sys/block
 OS_TOOLS_MISSING=()
 OS_PIDS=()
 SAMPLER_PIDS=()
@@ -135,7 +140,8 @@ ${B}CONNECTION${N} (precedence: --uri > --uri-file > --host/--user > interactive
     --port=PORT             Port (default 27017)
     --user=USER             Username (password via ${G}MDB_PWD${N} env or prompt)
     --auth-db=DB            Authentication database (default admin)
-    --auth-mech=MECH        SCRAM-SHA-256 | SCRAM-SHA-1 | MONGODB-X509 | ...
+    --auth-mech=MECH        SCRAM-SHA-256 | SCRAM-SHA-1 | ... (for MONGODB-X509 use
+                            --uri with tlsCertificateKeyFile=PATH)
     --replica-set=NAME      Replica set name
     --tls                   Enable TLS
     --tls-ca-file=PATH      CA file for TLS
@@ -162,16 +168,18 @@ ${B}MODE / SAMPLING${N}
                             are NOT collected in this mode — run the collector on
                             each host for those. This is the default when the
                             URI points at a replica set with more than one member.
-    --this-server-only      Collect only the server the URI connects to (OS
-                            metrics and host-facts included). Use it to keep
-                            the single-server run on a replica-set node.
+    --this-server-only      Collect only the server the URI connects to (with
+                            its OS metrics and host-facts when that server runs
+                            on this machine). Use it to keep the single-server
+                            run on a replica-set node.
 
 ${B}OUTPUT${N}
     --output-dir=PATH       Bundle output directory (default \$PWD)
     --ignore-users=CSV      Extra users excluded from the security audit
     --redact                Replace host names (this server, replica-set members,
-                            URI seeds, bind addresses) with host-<hash> in every
-                            bundle file and in the bundle file name. The hash is
+                            URI seeds, bind addresses) with host-<hash> and
+                            replica-set names with rs-<hash> in every bundle
+                            file and in the bundle file name. The hash is
                             salted per output folder (salt kept in .collector_state,
                             never bundled). Not replaced: user and role names,
                             database and collection names, file paths, and other
@@ -184,8 +192,8 @@ ${B}OUTPUT${N}
     --skip-missing-tools    Proceed non-interactively even if optional OS-metric
                             tools (iostat/vmstat/free) are missing
     --collect-host-facts    Force on-host facts (ulimits/df/os-release/NUMA) in
-                            oneshot even for a non-localhost target (Linux only;
-                            auto-enabled when the target is localhost)
+                            oneshot even when the server is not on this machine
+                            (Linux only; auto-enabled when it is)
     -h, --help              Show this help
 
 ${B}OPTIONAL OS-METRIC TOOLS${N} (sampled during time-series when present)
@@ -203,11 +211,20 @@ ${B}ENVIRONMENT${N}
 EOF
 }
 
+expand_tilde() {
+  # shellcheck disable=SC2088
+  case "$1" in
+    "~")   printf '%s' "$HOME" ;;
+    "~/"*) printf '%s/%s' "$HOME" "${1#\~/}" ;;
+    *)     printf '%s' "$1" ;;
+  esac
+}
+
 parse_args() {
   while [ $# -gt 0 ]; do
     case "$1" in
       --uri=*)             CONN_URI="${1#--uri=}" ;;
-      --uri-file=*)        CONN_URI_FILE="${1#--uri-file=}" ;;
+      --uri-file=*)        CONN_URI_FILE="$(expand_tilde "${1#--uri-file=}")" ;;
       --host=*)            CONN_HOST="${1#--host=}" ;;
       --port=*)            CONN_PORT="${1#--port=}" ;;
       --user=*)            CONN_USER="${1#--user=}" ;;
@@ -215,12 +232,12 @@ parse_args() {
       --auth-mech=*)       CONN_AUTHMECH="${1#--auth-mech=}" ;;
       --replica-set=*)     CONN_REPLSET="${1#--replica-set=}" ;;
       --tls)               CONN_TLS=1 ;;
-      --tls-ca-file=*)     CONN_TLS_CA="${1#--tls-ca-file=}"; CONN_TLS=1 ;;
+      --tls-ca-file=*)     CONN_TLS_CA="$(expand_tilde "${1#--tls-ca-file=}")"; CONN_TLS=1 ;;
       --tls-allow-invalid) CONN_TLS_ALLOW_INVALID=1; CONN_TLS=1 ;;
       --mode=*)            MODE="${1#--mode=}" ;;
       --interval=*)        INTERVAL="${1#--interval=}" ;;
       --duration=*)        DURATION="${1#--duration=}" ;;
-      --output-dir=*)      OUTPUT_ROOT="${1#--output-dir=}" ;;
+      --output-dir=*)      OUTPUT_ROOT="$(expand_tilde "${1#--output-dir=}")" ;;
       --ignore-users=*)    IGNORE_USERS="${1#--ignore-users=}" ;;
       --skip-missing-tools) SKIP_MISSING_TOOLS=1 ;;
       --collect-host-facts) COLLECT_HOST_FACTS=1 ;;
@@ -311,7 +328,14 @@ const conn = new Mongo(__uri);
 const admin = conn.getDB("admin");
 const db = admin;
 function OUT(o) { print(EJSON.stringify(o, { relaxed: true })); }
-function TRY(fn, fallback) { try { const r = fn(); return r; } catch (e) { return (fallback !== undefined) ? fallback : { error: String(e.message || e) }; } }
+function TRY(fn, fallback) { try { const r = fn(); return r; } catch (e) { DENIED(e); return (fallback !== undefined) ? fallback : { error: String(e.message || e) }; } }
+function DENIED(e) {
+  const m = String((e && e.message) || e);
+  if (!(e && e.code === 13) && !/not authorized|Unauthorized/.test(m)) return;
+  const c = m.match(/not authorized on (\S+) to execute command \{ ?([A-Za-z0-9_$]+)/);
+  try { if (process.env.MDB_DENIED_FILE)
+    require("fs").appendFileSync(process.env.MDB_DENIED_FILE, (c ? c[2] + " on " + c[1] : m.slice(0, 120)) + "\n"); } catch (x) {}
+}
 function EDITION(bi) {
   bi = bi || {};
   const mods = Array.isArray(bi.modules) ? bi.modules : [];
@@ -332,7 +356,7 @@ mdb_run_js() {
       "$JS_TIMEOUT" "$(( JS_TIMEOUT * 1000 ))"
     printf '%s\n' 'function PROGRESS(m) { try { require("fs").writeSync(3, m); } catch (e) {} }'
     mdb_prelude; printf '%s\n' "$body"; } > "$f"
-  MDB_URI="$MDB_URI" "$MONGOSH" --nodb --quiet --file "$f" 3>&2 2>>"$err"
+  MDB_URI="$MDB_URI" MDB_DENIED_FILE="$MDB_TMP/denied" "$MONGOSH" --nodb --quiet --file "$f" 3>&2 2>>"$err"
   local rc=$?
   rm -f "$f"
   if [ "$rc" -eq 124 ]; then
@@ -361,13 +385,13 @@ let topo = "standalone";
 if (hello.msg === "isdbgrid") topo = "sharded";
 else if (hello.setName) topo = "replicaSet";
 const sec = (cl.parsed && cl.parsed.security) || {};
-const probeAtlas = /mongodb\.net/i.test(__uri) || /^mongodb\+srv/i.test(__uri);
+const probeAtlas = /mongodb\.net/i.test(__uri);
 const probeVisible = Array.isArray(cl.argv) && cl.argv.length > 0;
 const auth = sec.authorization || (probeAtlas ? "enabled (Atlas-managed)" : probeVisible ? "disabled" : "unknown");
 let fcv = "";
 const f = TRY(() => admin.runCommand({ getParameter: 1, featureCompatibilityVersion: 1 }), {});
 if (f && f.featureCompatibilityVersion) fcv = f.featureCompatibilityVersion.version || "";
-const isAtlas = /mongodb\.net/i.test(__uri) || /^mongodb\+srv/i.test(__uri);
+const isAtlas = probeAtlas;
 function probeText(value, fallback) {
   return typeof value === "string" && value && !/[\x00-\x1f\x7f-\x9f"\\]/.test(value) ? value : fallback;
 }
@@ -378,6 +402,9 @@ print("STORAGE=" + probeText(ss.storageEngine && ss.storageEngine.name, "?"));
 print("AUTH=" + probeText(auth, "unknown"));
 print("FCV=" + probeText(fcv, ""));
 print("ATLAS=" + (isAtlas ? "true" : "false"));
+print("ME=" + probeText(hello.me, ""));
+const authUsers = TRY(() => admin.runCommand({ connectionStatus: 1 }).authInfo.authenticatedUsers, []);
+print("AUTHDB=" + probeText(Array.isArray(authUsers) && authUsers[0] ? authUsers[0].db : "", ""));
 JS
 )"
   [ -z "$out" ] && return 1
@@ -389,6 +416,9 @@ JS
   AUTH_ENABLED="$(printf '%s\n' "$out" | sed -n 's/^AUTH=//p')"
   FCV="$(printf '%s\n' "$out" | sed -n 's/^FCV=//p')"
   IS_ATLAS="$(printf '%s\n' "$out" | sed -n 's/^ATLAS=//p')"
+  MEMBER_NAME="$(printf '%s\n' "$out" | sed -n 's/^ME=//p')"
+  AUTH_DB="$(printf '%s\n' "$out" | sed -n 's/^AUTHDB=//p')"
+  valid_member_address "$MEMBER_NAME" || MEMBER_NAME=""
   SERVER_MAJOR="${SERVER_VERSION%%.*}"
   case "$HOSTNAME_S" in
     *:*|""|"?") ;;
@@ -427,6 +457,15 @@ check_prerequisites() {
     return 0
   fi
   if is_atlas_target; then OS_TOOLS_PRESENT=(); OS_TOOLS_MISSING=(); return 0; fi
+  if ! target_is_this_host; then
+    OS_TOOLS_PRESENT=(); OS_TOOLS_MISSING=(); OS_REMOTE=1
+    if [ -d /proc ]; then
+      echo "${C_DIM}  OS metrics not collected: ${HOSTNAME_S:-the server} does not run on this machine (run the collector on the database host for them).${C_RESET}" >&2
+    else
+      echo "${C_DIM}  OS metrics not collected: they need Linux (/proc) on the database host.${C_RESET}" >&2
+    fi
+    return 0
+  fi
 
   local hint_iostat="disk I/O charts        · install: apt install sysstat  / yum install sysstat"
   local hint_vmstat="CPU & swap charts      · install: apt install procps   / yum install procps-ng"
@@ -506,7 +545,16 @@ const out = {
   fcv: TRY(() => admin.runCommand({ getParameter: 1, featureCompatibilityVersion: 1 }).featureCompatibilityVersion.version, null),
   wt_cache_max_bytes: TRY(() => ss.wiredTiger.cache["maximum bytes configured"], null),
   wt_compression: TRY(() => parsed.storage.wiredTiger.collectionConfig.blockCompressor, "snappy"),
-  profiling: TRY(() => admin.getProfilingStatus(), null),
+  profiling: TRY(() => {
+    const st = admin.getProfilingStatus(), on = {};
+    let top = st.was || 0;
+    const names = TRY(() => admin.runCommand({ listDatabases: 1, nameOnly: true }).databases.map(d => d.name), []);
+    names.slice(0, 1000).forEach(n => {
+      const r = TRY(() => admin.getSiblingDB(n).runCommand({ profile: -1 }), null);
+      if (r && r.was > 0) { on[n] = r.was; top = Math.max(top, r.was); }
+    });
+    return Object.assign({}, st, { was: top, databases_on: on });
+  }, null),
   host_info: TRY(() => admin.runCommand({ hostInfo: 1 }))
 };
 const bi = TRY(() => admin.runCommand({ buildInfo: 1 }), {});
@@ -541,6 +589,7 @@ if (hello.setName) {
       set_name: rs.set, my_state: self ? self.stateStr : null,
       is_primary: self ? (self.state === 1) : null,
       lag_seconds: lag, member: member,
+      voting_members: conf.members ? conf.members.filter(cm => (cm.votes || 0) > 0).length : null,
       members: (rs.members || []).map(m => ({ name: m.name, state: m.stateStr, health: m.health, uptime: m.uptime, self: !!m.self })),
       oplog: TRY(() => { const i = admin.getSiblingDB("local").getReplicationInfo();
                          return { size_mb: i.logSizeMB, window_hours: i.timeDiffHours }; }, null)
@@ -594,6 +643,26 @@ connected_port() {
   parse_uri "$MDB_URI"
   local p; p="$(hp_port "${URI_HOSTS[0]:-}")"
   echo "${p:-27017}"
+}
+
+target_is_this_host() {
+  [ -d /proc ] || return 1
+  local port h me
+  port="$(hp_port "$HOSTNAME_S")"; [ -n "$port" ] || port=27017
+  find_mongod_pid_by_port "$port" >/dev/null 2>&1 || return 1
+  h="$(hp_host "$HOSTNAME_S")"
+  for me in "$(hostname 2>/dev/null)" "$(hostname -f 2>/dev/null)" "$(hostname -s 2>/dev/null)"; do
+    [ -n "$me" ] && [ "$h" = "$me" ] && return 0
+  done
+  return 1
+}
+
+single_member_uri() {
+  case "$MDB_URI" in
+    mongodb+srv://*|*replicaSet=*)
+      if [ "$TOPOLOGY" = replicaSet ] && [ -n "$MEMBER_NAME" ]; then member_uri "$MDB_URI" "$MEMBER_NAME"; return; fi ;;
+  esac
+  printf '%s' "$MDB_URI"
 }
 
 is_local_target() {
@@ -685,7 +754,7 @@ list_mongod_processes() {
 want_host_facts() {
   if is_atlas_target; then hf_note "--collect-host-facts skipped: Atlas manages the hosts"; return 1; fi
   if [ ! -d /proc ]; then hf_note "--collect-host-facts skipped: needs Linux (/proc)"; return 1; fi
-  is_local_target && return 0
+  target_is_this_host && return 0
   [ "$COLLECT_HOST_FACTS" = "1" ] || return 1
   hf_note "host facts are from this machine ($(hostname 2>/dev/null)), not from $(uri_host); run the collector on the database host for its facts"
   return 0
@@ -746,6 +815,8 @@ member_uri() {
     newq="${newq:+$newq&}$kv"
   done
   case "$seed" in mongodb+srv://*) case "&$newq&" in *tls=*|*ssl=*) : ;; *) newq="${newq:+$newq&}tls=true" ;; esac ;; esac
+  local asrc="${AUTH_DB:-admin}"; asrc="${asrc//\$/%24}"
+  case "$seed" in mongodb+srv://*) case "&$newq&" in *"&authSource="*) : ;; *) newq="${newq:+$newq&}authSource=$asrc" ;; esac ;; esac
   newq="${newq:+$newq&}directConnection=true"
   printf 'mongodb://%s%s%s?%s' "$cred" "$hp" "$path" "$newq"
 }
@@ -794,15 +865,26 @@ produce_host_facts() {
     read -r cm < "$pp/comm" 2>/dev/null || continue
     case "$cm" in chronyd|ntpd|systemd-timesyn|openntpd|numad) case " $daemons " in *" $cm "*) ;; *) daemons="${daemons:+$daemons }$cm" ;; esac ;; esac
   done
-  local q dev
-  for q in /sys/block/*/queue/scheduler; do
+  local q dev dmname dmdisk sl
+  for q in "$SYS_BLOCK"/*/queue/scheduler; do
     [ -r "$q" ] || continue
-    dev="$(printf '%s' "$q" | cut -d/ -f4)"
+    dev="${q%/queue/scheduler}"; dev="${dev##*/}"
     case "$dev" in loop*) continue ;; esac
-    schedtext="${schedtext}${dev}	$(cat "$q" 2>/dev/null)	$(cat "/sys/block/$dev/queue/read_ahead_kb" 2>/dev/null)
+    dmname="" dmdisk=""
+    if [ -r "$SYS_BLOCK/$dev/dm/name" ]; then
+      dmname="$(cat "$SYS_BLOCK/$dev/dm/name" 2>/dev/null)"
+      for sl in "$SYS_BLOCK/$dev"/slaves/*; do
+        [ -e "$sl" ] || continue
+        sl="${sl##*/}"
+        if [ -d "$SYS_BLOCK/$sl" ]; then dmdisk="$sl"
+        else dmdisk="$(for d in "$SYS_BLOCK"/*/"$sl"; do [ -d "$d" ] && { d="${d%/*}"; printf '%s' "${d##*/}"; break; }; done)"; fi
+        [ -n "$dmdisk" ] && break
+      done
+    fi
+    schedtext="${schedtext}${dev}	$(cat "$q" 2>/dev/null)	$(cat "$SYS_BLOCK/$dev/queue/read_ahead_kb" 2>/dev/null)	${dmname}	${dmdisk}
 "
   done
-  port="$(connected_port)"
+  port="$(hp_port "$HOSTNAME_S")"; [ -n "$port" ] || port="$(connected_port)"
   pid="$(find_mongod_pid_by_port "$port" 2>/dev/null)"
   [ -n "$pid" ] && limits="$(grep -E 'Max cpu time|Max file size|Max address space|Max locked memory|Max open files|Max resident set|Max processes' "/proc/$pid/limits" 2>/dev/null)"
   if [ -n "$pid" ] && [ -r "/proc/$pid/numa_maps" ]; then
@@ -843,7 +925,8 @@ produce_host_facts() {
     const df = lines(F.DF).map(l => { const c = l.split("\t");
       return { filesystem: c[0], type: c[1], size_kb: n(c[2]), used_kb: n(c[3]), avail_kb: n(c[4]), use_pct: c[5], mount: c[6],
         options: (c[7] || "").split(",").filter(o => /^(rw|ro|noatime|relatime|strictatime|nodiratime|lazytime|atime)$/.test(o)).join(",") || null }; });
-    const sched = lines(F.SCHED).map(l => { const c = l.split("\t"); return { device: c[0], scheduler: c[1], read_ahead_kb: n(c[2]) }; });
+    const sched = lines(F.SCHED).map(l => { const c = l.split("\t"); const o = { device: c[0], scheduler: c[1], read_ahead_kb: n(c[2]) };
+      if (c[3]) o.dm_name = c[3]; if (c[4]) o.dm_disk = c[4]; return o; });
     const limits = {};
     lines(F.LIMITS).forEach(l => { const m = l.match(/^Max (.+?)\s{2,}(\S+)\s+(\S+)(?:\s+(\S+))?\s*$/);
       if (m) limits[m[1].trim().toLowerCase().replace(/ /g, "_")] = { soft: m[2], hard: m[3], units: m[4] || "" }; });
@@ -880,7 +963,7 @@ produce_host_facts() {
                           mode: procs.length === 0 ? "none" : procs.length === 1 ? "single" : "multiple",
                           instances: procs },
       kernel_log: E.MDB_HF_KMSG_OK === "1"
-        ? { readable: true, oom_kills: kl.filter(x => /killed process|oom-kill/i.test(x)).length, recent: kl.slice(-50) }
+        ? { readable: true, oom_kills: kl.filter(x => /killed process/i.test(x)).length /* one line per kill */, recent: kl.slice(-50) }
         : null,
       software_raid: { present: E.MDB_HF_MDSTAT_OK === "1", mdstat: lines(F.MDSTAT) },
       block_devices: blk
@@ -899,7 +982,10 @@ TS_SUBTREE_JS='function pick(ss){return {
   globalLock: ss.globalLock, extra_info: ss.extra_info, opLatencies: ss.opLatencies,
   metrics: { document: ss.metrics && ss.metrics.document,
              queryExecutor: ss.metrics && ss.metrics.queryExecutor,
-             cursor: ss.metrics && ss.metrics.cursor },
+             cursor: ss.metrics && ss.metrics.cursor,
+             commands: ss.metrics && ss.metrics.commands && { aggregate: ss.metrics.commands.aggregate } },
+  queues: ss.queues && ss.queues.execution ? { execution: {
+    read: ss.queues.execution.read, write: ss.queues.execution.write } } : undefined,
   wiredTiger: ss.wiredTiger ? {
     cache: ss.wiredTiger.cache,
     concurrentTransactions: ss.wiredTiger.concurrentTransactions
@@ -919,9 +1005,11 @@ const out = { collected_at: new Date().toISOString(), checks: {} };
 const C = out.checks;
 
 const authImplied = !sec.authorization && (!!sec.keyFile || /x509|sendKeyFile/i.test(sec.clusterAuthMode || ""));
-const isAtlasUri = /mongodb\.net/i.test(__uri) || /^mongodb\+srv/i.test(__uri);
+const isAtlasUri = /mongodb\.net/i.test(__uri);
 const cmdlineVisible = Array.isArray(cl.argv) && cl.argv.length > 0;
-if (sec.authorization === "enabled" || authImplied) {
+if (sec.transitionToAuth) {
+  C.authorization = { value: "not enforced (transitionToAuth)", finding: "auth NOT enforced" };
+} else if (sec.authorization === "enabled" || authImplied) {
   C.authorization = { value: "enabled", finding: "ok" };
   if (authImplied) C.authorization.implied_by = sec.keyFile ? "keyFile" : "clusterAuthMode";
 } else if (sec.authorization) {
@@ -936,52 +1024,79 @@ if (sec.authorization === "enabled" || authImplied) {
 
 const bindList = ((net.bindIp || "") + "").split(",").map(s => s.trim()).filter(Boolean);
 const allIfaces = !!net.bindIpAll || bindList.some(b => b === "*" || b === "0.0.0.0" || b === "::");
-C.bind_ip = { value: net.bindIp || null, bindIpAll: allIfaces,
-  finding: allIfaces ? "bound to all interfaces" : "ok" };
+C.bind_ip = !cmdlineVisible
+  ? { value: "unknown", bindIpAll: false, finding: "configuration not visible to this user" }
+  : { value: net.bindIp || null, bindIpAll: allIfaces, finding: allIfaces ? "bound to all interfaces" : "ok" };
 
 const tlsMode = (net.tls && net.tls.mode) || (net.ssl && net.ssl.mode);
 if (!tlsMode && isAtlasUri) C.tls = { mode: "requireTLS", managed: "Atlas", finding: "ok" };
 else if (!tlsMode && !cmdlineVisible) C.tls = { mode: "unknown", finding: "configuration not visible to this user" };
 else {
   C.tls = { mode: tlsMode || "disabled" };
-  C.tls.finding = /requireTLS|preferTLS/i.test(C.tls.mode) ? "ok" : "TLS not required";
+  C.tls.finding = /requireTLS/i.test(C.tls.mode) ? "ok" : "TLS not required";
 }
 
 C.cluster_auth_mode = { value: (net.tls && net.tls.clusterAuthMode) || sec.clusterAuthMode || (sec.keyFile ? "keyFile" : null) };
 
-C.javascript_enabled = { value: (sec.javascriptEnabled != null ? sec.javascriptEnabled : true) };
-C.javascript_enabled.finding = C.javascript_enabled.value ? "server-side JS enabled" : "ok";
+if (!cmdlineVisible) C.javascript_enabled = { value: "unknown", finding: "configuration not visible to this user" };
+else {
+  C.javascript_enabled = { value: (sec.javascriptEnabled != null ? sec.javascriptEnabled : true) };
+  C.javascript_enabled.finding = C.javascript_enabled.value ? "server-side JS enabled" : "ok";
+}
 
 C.audit_log = { enabled: !!(parsed.auditLog && parsed.auditLog.destination) };
 C.edition = EDITION(TRY(() => admin.runCommand({ buildInfo: 1 }), {}));
 
+let usersRes = null, usersScope = "all databases", usersErr = null;
+try { usersRes = admin.runCommand({ usersInfo: { forAllDBs: true } }); }
+catch (e) {
+  DENIED(e);
+  usersScope = "admin only";
+  try { usersRes = admin.runCommand({ usersInfo: 1 }); } catch (e2) { DENIED(e2); usersErr = String(e2.message || e2); }
+}
+const listed = TRY(() => admin.runCommand({ listDatabases: 1, nameOnly: true }).databases.map(d => d.name), ["admin"]);
+const dbSet = new Set(Array.isArray(listed) ? listed : ["admin"]);
+dbSet.add("admin"); dbSet.delete("local"); dbSet.delete("config");   // no custom roles there
+((usersRes && usersRes.users) || []).forEach(u => { dbSet.add(u.db); (u.roles || []).forEach(r => dbSet.add(r.db)); });
+const customRoles = [], rolesSkipped = [];
+[...dbSet].forEach(dn => {
+  const r = TRY(() => conn.getDB(dn).runCommand({ rolesInfo: 1, showPrivileges: true, showBuiltinRoles: false }), null);
+  if (r && Array.isArray(r.roles)) r.roles.forEach(x => customRoles.push(x));
+  else rolesSkipped.push(dn);
+});
+const inherited = {};
+customRoles.forEach(r => { inherited[r.role + "@" + r.db] = (r.inheritedRoles || []).map(x => x.role + "@" + x.db); });
+const SUPER = /^(root|__system|userAdminAnyDatabase|restore)@|^(dbOwner|userAdmin)@admin$/;
+
 C.users = TRY(() => {
-  const res = admin.runCommand({ usersInfo: 1, showPrivileges: false });
+  if (usersErr) throw new Error(usersErr);
+  const res = usersRes || {}, scope = usersScope;
   const broad = [], legacy = [];
   (res.users || []).forEach(u => {
     const uname = u.user;
     if (ignore.includes(uname)) return;
     const roles = (u.roles || []).map(r => r.role + "@" + r.db);
-    const isBroad = roles.some(r => /^(root|__system|userAdminAnyDatabase|dbOwner)@/.test(r));
-    if (isBroad) broad.push({ user: uname, db: u.db, roles });
+    const all = roles.concat(...roles.map(r => inherited[r] || []));
+    const isBroad = all.some(r => SUPER.test(r));
+    if (isBroad) broad.push({ user: uname, db: u.db, roles, via: all.filter(r => SUPER.test(r) && !roles.includes(r)) });
     const mechs = u.mechanisms || [];
     if (mechs.includes("SCRAM-SHA-1") && !mechs.includes("SCRAM-SHA-256"))
       legacy.push({ user: uname, db: u.db, mechanisms: mechs });
   });
-  return { total: (res.users || []).length, broad_privilege_users: broad, legacy_scram_users: legacy };
+  return { total: (res.users || []).length, scope, broad_privilege_users: broad, legacy_scram_users: legacy };
 });
 
 C.dangerous_roles = TRY(() => {
-  const res = admin.runCommand({ rolesInfo: 1, showPrivileges: true, showBuiltinRoles: false });
+  if (!customRoles.length && rolesSkipped.includes("admin")) throw new Error("roles in admin could not be read");
   const bad = [];
-  (res.roles || []).forEach(r => {
-    (r.privileges || []).forEach(p => {
+  customRoles.forEach(r => {
+    (r.inheritedPrivileges || r.privileges || []).forEach(p => {
       const anyRes = p.resource && p.resource.anyResource;
       const anyAct = (p.actions || []).includes("anyAction");
       if (anyRes || anyAct) bad.push({ role: r.role, db: r.db, anyResource: !!anyRes, anyAction: !!anyAct });
     });
   });
-  return { count: bad.length, roles: bad };
+  return { count: bad.length, roles: bad, databases_not_readable: rolesSkipped };
 });
 
 OUT(out);
@@ -992,39 +1107,60 @@ produce_schema() {
   MDB_SCHEMA_MAX="$SCHEMA_MAX_COLLECTIONS" mdb_run_js <<'JS'
 const SYS = ["admin", "local", "config"];
 const MAXC = Number(process.env.MDB_SCHEMA_MAX) || 2000;
-let seenStats = 0, seenIdx = 0, skipStats = 0, skipIdx = 0, checked = 0;
+let seenStats = 0, seenIdx = 0, skipStats = 0, skipIdx = 0, failStats = 0, failIdx = 0, checked = 0;
 const tick = () => { checked++; if (checked % 100 === 0) PROGRESS("\n  schema: " + checked + " collections checked"); };
 const out = { collected_at: new Date().toISOString() };
 const dbs = TRY(() => admin.runCommand({ listDatabases: 1 }).databases, []);
 let totDb = 0, totData = 0, totStore = 0, totIdx = 0, totIdxSize = 0, totColl = 0;
 const userDbs = dbs.filter(d => !SYS.includes(d.name));
+const collNames = sdb => TRY(() => sdb.getCollectionInfos({ type: { $ne: "view" } },
+  { nameOnly: true, authorizedCollections: true }).map(c => c.name), null);
+const userStats = name => {
+  const sdb = conn.getDB(name);
+  const s = TRY(() => sdb.stats(), {});
+  const r = { dataSize: Number(s.dataSize) || 0, storageSize: Number(s.storageSize) || 0,
+    indexes: Number(s.indexes) || 0, indexSize: Number(s.indexSize) || 0,
+    objects: Number(s.objects) || 0, collections: Number(s.collections) || 0 };
+  const names = collNames(sdb);
+  if (names) {
+    r.collections = names.filter(n => !n.startsWith("system.")).length;
+    names.filter(n => n.startsWith("system.") && !n.startsWith("system.buckets.")).forEach(n => {
+      const c = TRY(() => sdb.getCollection(n).stats(), null);
+      if (!c) return;
+      r.dataSize -= Number(c.size) || 0; r.storageSize -= Number(c.storageSize) || 0;
+      r.indexes -= Number(c.nindexes) || 0; r.indexSize -= Number(c.totalIndexSize) || 0;
+      r.objects -= Number(c.count) || 0;
+    });
+    Object.keys(r).forEach(k => { if (r[k] < 0) r[k] = 0; });
+  }
+  return r;
+};
+const statsOf = {};
 userDbs.forEach(d => {
-  const s = TRY(() => conn.getDB(d.name).stats(), {});
+  const s = statsOf[d.name] = userStats(d.name);
   totDb++;
-  totData += Number(s.dataSize) || 0; totStore += Number(s.storageSize) || 0;
-  totIdx += Number(s.indexes) || 0; totIdxSize += Number(s.indexSize) || 0;
-  totColl += Number(s.collections) || 0;
+  totData += s.dataSize; totStore += s.storageSize;
+  totIdx += s.indexes; totIdxSize += s.indexSize;
+  totColl += s.collections;
 });
 out.totals = { databases: totDb, dataSize: totData, storageSize: totStore,
   indexes: totIdx, indexSize: totIdxSize, collections: totColl };
 
-const top = userDbs.slice().sort((a, b) => (b.sizeOnDisk || 0) - (a.sizeOnDisk || 0)).slice(0, 10);
-out.top_databases = top.map(d => {
-  const s = TRY(() => conn.getDB(d.name).stats(), {});
-  return { db: d.name, dataSize: s.dataSize, storageSize: s.storageSize,
-    indexes: s.indexes, indexSize: s.indexSize, collections: s.collections, objects: s.objects };
-});
+const onDisk = d => statsOf[d.name].storageSize + statsOf[d.name].indexSize;
+const top = userDbs.slice().sort((a, b) => onDisk(b) - onDisk(a)).slice(0, 10);
+out.top_databases = top.map(d => Object.assign({ db: d.name }, statsOf[d.name]));
 
 const topColls = [], nearIndexLimit = [], capped = [], unused = [], idxGtData = [];
 top.forEach(d => {
   const sdb = conn.getDB(d.name);
-  const names = TRY(() => sdb.getCollectionNames(), []);
+  const names = collNames(sdb) || [];
   const cstats = [];
   names.forEach(n => {
+    if (n.startsWith("system.")) return;
     if (seenStats >= MAXC) { skipStats++; return; }
     seenStats++; tick();
     const st = TRY(() => sdb.getCollection(n).stats(), null);
-    if (!st) return;
+    if (!st) { failStats++; return; }
     cstats.push({ ns: st.ns, size: st.size, count: st.count, avgObjSize: st.avgObjSize,
       storageSize: st.storageSize, capped: st.capped, nindexes: st.nindexes, totalIndexSize: st.totalIndexSize });
     if (st.capped) capped.push({ ns: st.ns, maxSize: st.maxSize, max: st.max });
@@ -1034,9 +1170,17 @@ top.forEach(d => {
       idxGtData.push({ ns: st.ns, storageSize: stb, size: Number(st.size) || 0, totalIndexSize: ixb, nindexes: st.nindexes });
     const ix = TRY(() => sdb.getCollection(n).aggregate([{ $indexStats: {} }], { maxTimeMS: 60000 }).toArray(), null);
     if (Array.isArray(ix)) {
+      const byName = {};
       ix.forEach(i => {
-        if (i.name !== "_id_" && i.accesses && Number(i.accesses.ops) === 0)
-          unused.push({ ns: st.ns, index: i.name, since: i.accesses.since });
+        if (i.name === "_id_" || !i.accesses) return;
+        const e = byName[i.name] || (byName[i.name] = { ops: 0, since: i.accesses.since, spec: i.spec || {} });
+        e.ops += Number(i.accesses.ops) || 0;              // ops is a Long in mongosh: add as a number
+        if (i.accesses.since < e.since) e.since = i.accesses.since;
+      });
+      Object.entries(byName).forEach(([name, e]) => {
+        if (e.ops === 0)
+          unused.push({ ns: st.ns, index: name, since: e.since, unique: !!e.spec.unique,
+                        ttl: e.spec.expireAfterSeconds == null ? null : Number(e.spec.expireAfterSeconds) });
       });
     }
   });
@@ -1051,18 +1195,18 @@ out.unused_indexes = unused;
 
 const redundant = [], duplicates = [];
 const optsOf = i => ({ collation: JSON.stringify(i.collation || null), unique: !!i.unique, sparse: !!i.sparse,
-  partial: JSON.stringify(i.partialFilterExpression || null), ttl: i.expireAfterSeconds == null ? null : i.expireAfterSeconds });
+  partial: JSON.stringify(i.partialFilterExpression || null), ttl: i.expireAfterSeconds == null ? null : i.expireAfterSeconds,
+  wildcard: JSON.stringify(i.wildcardProjection || null) });
 const sameOpts = (a, b) => JSON.stringify(optsOf(a)) === JSON.stringify(optsOf(b));
 const keyList = i => Object.entries(i.key);
 userDbs.forEach(d => {
   const sdb = conn.getDB(d.name);
-  const names = TRY(() => sdb.getCollectionNames(), []);
-  names.forEach(n => {
+  (collNames(sdb) || []).forEach(n => {
     if (n.startsWith("system.")) return;
     if (seenIdx >= MAXC) { skipIdx++; return; }
     seenIdx++; tick();
     const all = TRY(() => sdb.getCollection(n).getIndexes(), null);
-    if (!Array.isArray(all)) return;
+    if (!Array.isArray(all)) { failIdx++; return; }
     const ns = d.name + "." + n;
     const idx = all.filter(i => i.name !== "_id_" && !i.hidden);
     idx.forEach((a, ia) => {
@@ -1080,6 +1224,8 @@ userDbs.forEach(d => {
         if (a === b) return;
         const kb = keyList(b), ob = optsOf(b);
         if (ka.length >= kb.length) return;
+        if (ka.concat(kb).some(([k]) => k.includes("$**"))) return;   // wildcard keys are not prefixes
+        if (kb.some(([, v]) => ["text", "2dsphere", "2d", "geoHaystack"].includes(v))) return;
         if (ob.partial !== "null" || ob.sparse || oa.collation !== ob.collation) return;
         if (!ka.every(([k, v], p) => kb[p][0] === k && kb[p][1] === v)) return;
         redundant.push({ ns, index: a.name, key: a.key, covered_by: b.name, covered_key: b.key });
@@ -1089,7 +1235,9 @@ userDbs.forEach(d => {
 });
 out.redundant_indexes = redundant;
 out.duplicate_indexes = duplicates;
-out.schema_limits = { max_collections: MAXC, stats_skipped: skipStats, index_skipped: skipIdx };
+out.schema_limits = { max_collections: MAXC, stats_skipped: skipStats, index_skipped: skipIdx,
+  stats_checked: seenStats - failStats, stats_failed: failStats, index_checked: seenIdx - failIdx, index_failed: failIdx,
+  top_databases: top.length, databases: userDbs.length };
 if (skipStats || skipIdx)
   PROGRESS("\n  schema: over the cap of " + MAXC + " collections; " + skipStats + " + " + skipIdx +
            " skipped (--schema-max-collections)\n");
@@ -1097,8 +1245,30 @@ OUT(out);
 JS
 }
 
+DENIED_EXTRA=()
+denied_commands() {
+  local -a f=()
+  [ -s "${MDB_TMP:-}/denied" ] && f+=("$MDB_TMP/denied")
+  local x; for x in "${DENIED_EXTRA[@]}"; do [ -s "$x" ] && f+=("$x"); done
+  [ ${#f[@]} -gt 0 ] || return 0
+  sort -u "${f[@]}" | head -n 10 | paste -sd, - | sed 's/,/, /g'
+}
+say_denied() {
+  [ -n "$1" ] && [ "${DENIED_SHOWN:-0}" != 1 ] || return 0
+  DENIED_SHOWN=1
+  echo "${C_YELLOW}  ! the user may not run: $1. Those parts are missing from the bundle (README → Required privileges).${C_RESET}" >&2
+}
+tar_owner() {
+  TOWNER=()
+  [ "$REDACT" = "1" ] || return 0
+  case "$(tar --version 2>/dev/null)" in *GNU*) TOWNER=(--owner=0 --group=0 --numeric-owner) ;;
+    *) TOWNER=(--uid 0 --gid 0 --uname root --gname root) ;; esac
+}
+
 write_manifest() {
-  local file="$1" mode="$2" artifacts="$3" warnings="${4:-}" extra="${5:-}"
+  local file="$1" mode="$2" artifacts="$3" warnings="${4:-}" extra="${5:-}" den
+  den="$(denied_commands)"
+  [ -n "$den" ] && warnings="${warnings:+$warnings;}missing_privileges:not allowed: $den"
   local fpin="$HOSTNAME_S"; [ "$REDACT" = "1" ] && fpin="$(redact_salt)$HOSTNAME_S"
   local fp; fp="$(printf '%s' "$fpin" | shasum -a 256 2>/dev/null | cut -c1-16)"
   [ -z "$fp" ] && fp="$(printf '%s' "$fpin" | sha256sum 2>/dev/null | cut -c1-16)"
@@ -1169,11 +1339,19 @@ redact_workdir() {
     };
     (process.env.MDB_RD_HOSTS || "").split(",").forEach(add);
     const HOSTKEYS = new Set(["host", "hostname", "me", "primary", "syncSourceHost", "syncingTo"]);
+    const SETKEYS = ["set", "setName", "set_name", "replSet", "replSetName", "replica_set", "configsvrConnectionString", "configDB"];
+    const sets = new Set();
+    const addSet = v => {
+      const i = v.indexOf("/"), name = (i < 0 ? v : v.slice(0, i)).trim();
+      if (name) sets.add(name);
+      if (i >= 0) v.slice(i + 1).split(",").forEach(add);
+    };
     const walk = (o, parent) => {
       if (Array.isArray(o)) { o.forEach(v => walk(v, parent)); return; }
       if (!o || typeof o !== "object") return;
       for (const [k, v] of Object.entries(o)) {
-        if (HOSTKEYS.has(k) && typeof v === "string") add(v);
+        if (SETKEYS.includes(k) && typeof v === "string") addSet(v);
+        else if (HOSTKEYS.has(k) && typeof v === "string") add(v);
         else if (k === "hosts" && Array.isArray(v)) v.forEach(add);
         else if (k === "bindIp" && typeof v === "string") v.split(",").forEach(add);
         else if (k === "name" && parent === "members" && typeof v === "string") add(v);
@@ -1197,6 +1375,12 @@ redact_workdir() {
     const map = [...hosts].sort((a, b) => b.length - a.length)
       .map(h => [h, "host-" + crypto.createHash("sha256").update((process.env.MDB_RD_SALT || "") + h).digest("hex").slice(0, 12)]);
     const res = map.map(([h, r]) => [new RegExp("(?<![A-Za-z0-9_-])" + esc(h) + "(?![A-Za-z0-9_-])", "g"), r]);
+    const keyAlt = SETKEYS.join("|");
+    [...sets].sort((a, b) => b.length - a.length).forEach(n => {
+      const r = "rs-" + crypto.createHash("sha256").update((process.env.MDB_RD_SALT || "") + "set:" + n).digest("hex").slice(0, 12);
+      res.push([new RegExp("(\"(?:" + keyAlt + ")\"\\s*:\\s*\")" + esc(n) + "(?=[\"/])", "g"), "$1" + r]);
+      res.push([new RegExp("(\"--(?:replSet|configdb)\"\\s*,\\s*\"|\"--(?:replSet|configdb)=)" + esc(n) + "(?=[\"/])", "g"), "$1" + r]);
+    });
     for (const p of files) {
       let s = read(p);
       for (const [re, r] of res) s = s.replace(re, r);
@@ -1221,7 +1405,9 @@ make_bundle() {
     done <<< "$map"
   fi
   local path="$root/$name"
-  COPYFILE_DISABLE=1 tar -czf "$path" -C "$dir" . || return 1
+  tar_owner
+  COPYFILE_DISABLE=1 tar "${TOWNER[@]}" -czf "$path" -C "$dir" . || return 1
+  say_denied "$(denied_commands)"
   echo "$path"
 }
 
@@ -1406,7 +1592,7 @@ run_pair() {
     if _pair_snap1 "$wd/m1" "$seed" 1; then
       n=1; exp="$root/mongodb_collector_pair_$(bundle_tag "$HOSTNAME_S")_${ts}.tar.gz"
       case "$seed" in
-        mongodb+srv://*|*replicaSet=*) [ "$TOPOLOGY" = replicaSet ] && printf '%s\n' "$HOSTNAME_S" > "$wd/m1/target" ;;
+        mongodb+srv://*|*replicaSet=*) [ "$TOPOLOGY" = replicaSet ] && [ -n "$MEMBER_NAME" ] && printf '%s\n' "$MEMBER_NAME" > "$wd/m1/target" ;;
       esac
     fi
     scope="this server only"
@@ -1606,6 +1792,7 @@ run_schema() {
 
 _os_bytes_init() { OS_BYTES=0; [ -f "$1" ] && OS_BYTES="$(wc -c < "$1" | tr -d ' ')"; }
 _os_append() {
+  kill -0 "$$" 2>/dev/null || return 1
   if (( OS_BYTES + ${#2} > OS_NDJSON_MAX )); then : > "$1.capped"; return 1; fi
   printf '%s' "$2" >> "$1"; OS_BYTES=$(( OS_BYTES + ${#2} ))
 }
@@ -1686,6 +1873,7 @@ _write_sampler_js() {
   { mdb_prelude
     printf 'const INTERVAL_MS=%s;\n' "$(( iv * 1000 ))"
     printf 'const DURATION_MS=%s;\n' "$dur_ms"
+    printf 'const OWNER_PID=%s;\n' "$$"
     cat <<JS
 $TS_SUBTREE_JS
 const start = Date.now();
@@ -1706,6 +1894,15 @@ function myRole() {
     return h.isWritablePrimary ? "PRIMARY" : (h.arbiterOnly ? "ARBITER" : (h.secondary ? "SECONDARY" : null));
   }, null);
 }
+function selfCounters() {
+  return TRY(() => {
+    const s = admin.runCommand({ serverStatus: 1, wiredTiger: 0, tcmalloc: 0, locks: 0, repl: 0, transactions: 0,
+                                 storageEngine: 0, network: 0, opLatencies: 0, asserts: 0, connections: 0 });
+    const q = s.metrics.queryExecutor, cs = q.collectionScans;
+    return { cs: Number(cs.nonTailable != null ? cs.nonTailable : cs.total), so: Number(q.scannedObjects),
+             q: Number(s.opcounters.query), ret: Number(s.metrics.document.returned) };
+  }, null);
+}
 let oplogInfoAllowed = true;   // becomes false after Atlas refuses getReplicationInfo (AtlasError)
 function oplogWindowH() {
   let w = null;
@@ -1724,15 +1921,23 @@ function oplogWindowH() {
   }, null);
   return a ? { oplogWindowH: a.window_h, oplogSizeMB: a.size_mb } : { oplogWindowH: null };
 }
+const ownerAlive = () => { try { process.kill(OWNER_PID, 0); return true; } catch (e) { return e.code === "EPERM"; } };
 while (true) {
+  if (!ownerAlive()) break;
   const loopStart = Date.now();   // samples start every INTERVAL_MS: the sample's own time is not added
   const ss = TRY(() => admin.serverStatus(), null);
   const now = new Date();
   if (ss) {
     const restart = (prevUptime !== null && ss.uptime < prevUptime);
     prevUptime = ss.uptime;
+    const repl = { lagSeconds: lag(), role: myRole() };
+    const c0 = selfCounters();
+    Object.assign(repl, oplogWindowH());
+    const c1 = selfCounters();
     const rec = { ts: now.toISOString(), uptime: ss.uptime, restart_detected: restart,
-                  status: pick(ss), repl: Object.assign({ lagSeconds: lag(), role: myRole() }, oplogWindowH()) };
+                  status: pick(ss), repl };
+    if (c0 && c1) rec.self = { coll_scans: c1.cs - c0.cs, scanned_objects: c1.so - c0.so,
+                               op_query: c1.q - c0.q, doc_returned: c1.ret - c0.ret };
     const late = prevOk === null ? 0 : (now - prevOk) - INTERVAL_MS;
     if (late > INTERVAL_MS) rec.gap_seconds = Math.round(late / 1000);
     prevOk = now;
@@ -1852,7 +2057,7 @@ _timeseries_main() {
   SAMPLER_PID=""; OS_PIDS=()
   local os_artifacts=""
   if [ "$TS_STOP" != "1" ]; then
-  ( MDB_URI="$MDB_URI" "$MONGOSH" --nodb --quiet --file "$sfile" >>"$ndjson" 2>>"$MDB_TMP/mongosh.err" ) &
+  ( MDB_URI="$(single_member_uri)" MDB_DENIED_FILE="$MDB_TMP/denied" "$MONGOSH" --nodb --quiet --file "$sfile" >>"$ndjson" 2>>"$MDB_TMP/mongosh.err" ) &
   SAMPLER_PID=$!
 
   if os_tool_present vmstat;  then os_collect_vmstat  "$iv" "$work/os_vmstat.ndjson" & OS_PIDS+=("$!"); fi
@@ -1890,6 +2095,7 @@ _timeseries_main() {
   [ ${#OS_TOOLS_MISSING[@]} -gt 0 ] && warnings="$(IFS=,; echo "os_tools_missing:${OS_TOOLS_MISSING[*]}")"
   [ -n "$gapw" ] && warnings="${warnings:+$warnings;}$gapw"
   [ -n "$capw" ] && warnings="${warnings:+$warnings;}$capw"
+  [ "$OS_REMOTE" = "1" ] && warnings="${warnings:+$warnings;}os_remote:OS metrics not collected — run the collector on the database host (Linux) for them"
   local tag; tag="$(sanitize_tag "$HOSTNAME_S")"
   local path
   if ! write_manifest "$work/manifest.json" "timeseries" \
@@ -1935,7 +2141,7 @@ _ts_late_member() {
   printf '%s\n' "$HOSTNAME_S" "$SERVER_VERSION" "$TOPOLOGY" "$STORAGE_ENGINE" "$FCV" \
     "$(( SECONDS - t0 ))" > "$w/meta"
   _write_sampler_js "$w/sampler.js" "$iv" "$left"
-  MDB_URI="$MDB_URI" exec "$MONGOSH" --nodb --quiet --file "$w/sampler.js" \
+  MDB_URI="$MDB_URI" MDB_DENIED_FILE="$MDB_TMP/denied" exec "$MONGOSH" --nodb --quiet --file "$w/sampler.js" \
     >>"$w/server_status.ndjson" 2>>"$MDB_TMP/mongosh.err"
 }
 
@@ -1977,7 +2183,7 @@ run_ts_all_members() {
     MDB_URI="${muris[$i]}" produce_checks     > "$w/checks.json"
     [ -s "$w/parameters.json" ] || echo '{"error": "parameters not collected from this member"}' > "$w/parameters.json"
     [ -s "$w/checks.json" ]     || echo '{"error": "checks not collected from this member"}' > "$w/checks.json"
-    ( MDB_URI="${muris[$i]}" "$MONGOSH" --nodb --quiet --file "$sfile" >>"$w/server_status.ndjson" 2>>"$MDB_TMP/mongosh.err" ) &
+    ( MDB_URI="${muris[$i]}" MDB_DENIED_FILE="$MDB_TMP/denied" "$MONGOSH" --nodb --quiet --file "$sfile" >>"$w/server_status.ndjson" 2>>"$MDB_TMP/mongosh.err" ) &
     SAMPLER_PIDS+=("$!")
     works+=("$w"); tags+=("$(sanitize_tag "$HOSTNAME_S")")
     hosts+=("$HOSTNAME_S"); vers+=("$SERVER_VERSION"); topos+=("$TOPOLOGY"); stores+=("$STORAGE_ENGINE"); fcvs+=("$FCV")
@@ -2071,7 +2277,10 @@ detach_run() {
 explain_connect_failure() {
   local err="" last=""
   [ -s "$MDB_TMP/mongosh.err" ] && err="$(cat "$MDB_TMP/mongosh.err")" && last="$(printf '%s' "$err" | grep -v '^\s*$' | tail -1 | cut -c1-220)"
-  echo "mongodb_collector: cannot connect." >&2
+  case "$err" in
+    *"not authorized"*|*Unauthorized*) echo "mongodb_collector: connected, but the user may not run a command the collector needs." >&2 ;;
+    *) echo "mongodb_collector: cannot connect." >&2 ;;
+  esac
   local atlas=0; { is_atlas_host "${CONN_HOST:-}" || [[ "$MDB_URI" == *mongodb.net* ]]; } && atlas=1
   if [ "$atlas" = 1 ]; then
     case "$MDB_URI" in *@*) ;; *) echo "  The connection string has no user name. Type the user and password at the prompts, or paste mongodb+srv://USER:PASSWORD@<cluster>.mongodb.net/admin." >&2 ;; esac
@@ -2159,7 +2368,7 @@ connection_wizard() {
 }
 
 is_atlas_host() { case "${1:-}" in *.mongodb.net) return 0 ;; *) return 1 ;; esac; }
-is_atlas_target() { is_atlas_host "${CONN_HOST:-}" || [[ "${MDB_URI:-}" == *mongodb.net* ]] || [[ "${MDB_URI:-}" == mongodb+srv://* ]]; }
+is_atlas_target() { is_atlas_host "${CONN_HOST:-}" || [[ "${MDB_URI:-}" == *mongodb.net* ]]; }
 
 ask_output_dir() {
   [ "$OUTPUT_ASK" = "1" ] && [ -t 0 ] || return 0
@@ -2636,7 +2845,8 @@ drain_input() {
 menu_audit() {
   local tag="$1" d f; d="$(session_dir)"; mkdir -p "$d"; f="$d/$tag.json"
   busy_begin "running the $tag audit on the cluster"
-  local prc
+  local prc n0=0
+  [ -s "$MDB_TMP/denied" ] && n0="$(wc -l < "$MDB_TMP/denied" | tr -d ' ')"
   if [ "$tag" = security ]; then produce_security > "$f.tmp"; else produce_schema > "$f.tmp"; fi
   prc=$?
   busy_end
@@ -2646,6 +2856,9 @@ menu_audit() {
   fi
   if [ -s "$f.tmp" ]; then
     mv "$f.tmp" "$f"; state_set "last_$tag=$(now_short)"
+    rm -f "$d/.$tag.denied"
+    [ -s "$MDB_TMP/denied" ] && tail -n +"$(( n0 + 1 ))" "$MDB_TMP/denied" > "$d/.$tag.denied"
+    [ -s "$d/.$tag.denied" ] || rm -f "$d/.$tag.denied"
     echo "${C_GREEN}  saved:${C_RESET} $f (goes into the bundle at [8])" >&2
   else
     rm -f "$f.tmp"; echo "${C_YELLOW}  the $tag audit returned nothing${C_RESET}" >&2; return 1
@@ -2765,7 +2978,7 @@ menu_finalize() {
   fi
   more="$(printf '%s' "$more" | tr '\n' ';')"; more="${more%;}"
   state_set "last_packaged=$path" "last_packaged_items=${items:-time-series}" "last_packaged_at=$(now_short)"
-  [ -n "$items" ] && rm -f "$(session_dir)/security.json" "$(session_dir)/schema.json"
+  [ -n "$items" ] && rm -f "$(session_dir)/security.json" "$(session_dir)/schema.json" "$(session_dir)/.security.denied" "$(session_dir)/.schema.denied"
   if [ "$ot_failed" -eq 0 ]; then rm -rf "$(session_dir)/oneshot"
   else echo "${C_YELLOW}  ! a one-time bundle was not written; the one-time collection is kept for [8]${C_RESET}" >&2; fi
   local tsb; tsb="$(state_get ts_bundles)"
@@ -2797,12 +3010,24 @@ artifacts_csv() {
 }
 repack_bundle() {
   local bundle="$1" src="$2"; shift 2
-  local w csv; w="$(mktemp -d "$MDB_TMP/repack.XXXXXX")" || return 1
+  local w csv a item den=""; w="$(mktemp -d "$MDB_TMP/repack.XXXXXX")" || return 1
   tar -xzf "$bundle" -C "$w" || return 1
-  add_session_to_dir "$w" "$src" "$@"
+  if [ "$REDACT" = "1" ]; then
+    a="$(mktemp -d "$MDB_TMP/repack_add.XXXXXX")" || return 1
+    add_session_to_dir "$a" "$src" "$@"
+    redact_workdir "$a" >/dev/null || { echo "mongodb_collector: --redact failed; $bundle not changed" >&2; return 1; }
+    cp "$a"/* "$w/" || return 1
+  else
+    add_session_to_dir "$w" "$src" "$@"
+  fi
+  local -a dfiles=()
+  for item in "$@"; do [ -s "$src/.$item.denied" ] && dfiles+=("$src/.$item.denied"); done
+  [ ${#dfiles[@]} -gt 0 ] && den="$(sort -u "${dfiles[@]}" | head -n 10 | paste -sd, - | sed 's/,/, /g')"
   csv="$(artifacts_csv "$w")"
-  rewrite_artifacts "$w/manifest.json" "$csv" || return 1
-  ( cd "$w" && COPYFILE_DISABLE=1 tar -czf "$bundle.tmp" . ) && mv "$bundle.tmp" "$bundle"
+  rewrite_artifacts "$w/manifest.json" "$csv" "$den" || return 1
+  tar_owner
+  ( cd "$w" && COPYFILE_DISABLE=1 tar "${TOWNER[@]}" -czf "$bundle.tmp" . ) && mv "$bundle.tmp" "$bundle" || return 1
+  say_denied "$den"
 }
 auto_pack_session() {
   local bundle="$1" items audits
@@ -2816,15 +3041,23 @@ auto_pack_session() {
   [ ${#audit_list[@]} -gt 0 ] && { repack_bundle "$bundle" "$(session_dir)" "${audit_list[@]}" || return 1; }
   case " $items " in *" one-time "*) bundle_one_time | while IFS= read -r b; do echo "one-time bundle: $b" >&2; done ;; esac
   state_set "last_packaged=$bundle" "last_packaged_items=$items" "last_packaged_at=$(now_short)"
-  rm -f "$(session_dir)/security.json" "$(session_dir)/schema.json"
+  rm -f "$(session_dir)/security.json" "$(session_dir)/schema.json" "$(session_dir)/.security.denied" "$(session_dir)/.schema.denied"
   rm -rf "$(session_dir)/oneshot"
 }
 rewrite_artifacts() {
   local err=/dev/null; [ -d "${MDB_TMP:-}" ] && err="$MDB_TMP/mongosh.err"
-  MDB_MF_FILE="$1" MDB_MF_ARTIFACTS="$2" "$MONGOSH" --nodb --quiet --eval '
+  MDB_MF_FILE="$1" MDB_MF_ARTIFACTS="$2" MDB_MF_DENIED="${3:-}" "$MONGOSH" --nodb --quiet --eval '
     const E = process.env, fs = require("fs");
     const m = JSON.parse(fs.readFileSync(E.MDB_MF_FILE, "utf8"));
     m.artifacts = (E.MDB_MF_ARTIFACTS || "").split(",").filter(a => a).map(a => ({ name: a, schema_version: 1 }));
+    if (E.MDB_MF_DENIED) {    // merged into the one missing_privileges warning
+      const P = "missing_privileges:not allowed: ";
+      if (!Array.isArray(m.warnings)) m.warnings = [];
+      const i = m.warnings.findIndex(w => typeof w === "string" && w.startsWith(P));
+      const have = i < 0 ? [] : m.warnings[i].slice(P.length).split(", ");
+      const w = P + [...new Set(have.concat(E.MDB_MF_DENIED.split(", ")))].filter(x => x).sort().join(", ");
+      if (i < 0) m.warnings.push(w); else m.warnings[i] = w;
+    }
     fs.writeFileSync(E.MDB_MF_FILE + ".tmp", JSON.stringify(m, null, 2) + "\n");
   ' 2>>"$err" && mv "$1.tmp" "$1" || { rm -f "$1.tmp"; echo "mongodb_collector: could not update $1" >&2; return 1; }
 }
@@ -2833,9 +3066,12 @@ bundle_session() {
   local w mode ts tag path; w="$(mktemp -d "$MDB_TMP/session.XXXXXX")" || return 1
   add_session_to_dir "$w" "$src" "$@"
   case " $* " in *" one-time "*) mode=oneshot ;; *" schema "*) mode=schema ;; *) mode=security ;; esac
-  write_manifest "$w/manifest.json" "$mode" "$(artifacts_csv "$w")" "" || return 1
+  local item; DENIED_EXTRA=()
+  for item in "$@"; do DENIED_EXTRA+=("$src/.$item.denied"); done
+  write_manifest "$w/manifest.json" "$mode" "$(artifacts_csv "$w")" "" || { DENIED_EXTRA=(); return 1; }
   ts="$(timestamp)"; tag="$(sanitize_tag "$HOSTNAME_S")"
-  path="$(make_bundle "mongodb_collector_${mode}_${tag}_${ts}.tar.gz" "$w")" || return 1
+  path="$(make_bundle "mongodb_collector_${mode}_${tag}_${ts}.tar.gz" "$w")" || { DENIED_EXTRA=(); return 1; }
+  DENIED_EXTRA=()
   echo "$path"
 }
 
@@ -3122,6 +3358,8 @@ resolve_password() {
 main() {
   parse_args "$@" || exit 1
   [ "$HELP_SHOWN" = "1" ] && exit 0
+  command -v "$MONGOSH" >/dev/null 2>&1 || {
+    echo "${C_RED}mongodb_collector: mongosh not found. Install the MongoDB Shell (mongosh), or set MONGOSH=/path/to/mongosh.${C_RESET}" >&2; exit 1; }
   setup_tmp || exit 1
   [ "${MODE:-}" = "pair-finalizer" ] && trap 'PAIR_STOP=1' INT TERM
   [ "${MODE:-}" = "timeseries-runner" ] && trap 'TS_STOP=1' INT TERM
