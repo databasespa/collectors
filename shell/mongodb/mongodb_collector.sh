@@ -53,6 +53,7 @@ TS_BUNDLES=""
 OS_TOOLS_PRESENT=()
 OS_REMOTE=0
 MEMBER_NAME=""
+AUTH_DB=""
 SYS_BLOCK=/sys/block
 OS_TOOLS_MISSING=()
 OS_PIDS=()
@@ -402,6 +403,8 @@ print("AUTH=" + probeText(auth, "unknown"));
 print("FCV=" + probeText(fcv, ""));
 print("ATLAS=" + (isAtlas ? "true" : "false"));
 print("ME=" + probeText(hello.me, ""));
+const authUsers = TRY(() => admin.runCommand({ connectionStatus: 1 }).authInfo.authenticatedUsers, []);
+print("AUTHDB=" + probeText(Array.isArray(authUsers) && authUsers[0] ? authUsers[0].db : "", ""));
 JS
 )"
   [ -z "$out" ] && return 1
@@ -414,6 +417,7 @@ JS
   FCV="$(printf '%s\n' "$out" | sed -n 's/^FCV=//p')"
   IS_ATLAS="$(printf '%s\n' "$out" | sed -n 's/^ATLAS=//p')"
   MEMBER_NAME="$(printf '%s\n' "$out" | sed -n 's/^ME=//p')"
+  AUTH_DB="$(printf '%s\n' "$out" | sed -n 's/^AUTHDB=//p')"
   valid_member_address "$MEMBER_NAME" || MEMBER_NAME=""
   SERVER_MAJOR="${SERVER_VERSION%%.*}"
   case "$HOSTNAME_S" in
@@ -811,7 +815,8 @@ member_uri() {
     newq="${newq:+$newq&}$kv"
   done
   case "$seed" in mongodb+srv://*) case "&$newq&" in *tls=*|*ssl=*) : ;; *) newq="${newq:+$newq&}tls=true" ;; esac ;; esac
-  case "$seed" in mongodb+srv://*) case "&$newq&" in *"&authSource="*) : ;; *) newq="${newq:+$newq&}authSource=admin" ;; esac ;; esac
+  local asrc="${AUTH_DB:-admin}"; asrc="${asrc//\$/%24}"
+  case "$seed" in mongodb+srv://*) case "&$newq&" in *"&authSource="*) : ;; *) newq="${newq:+$newq&}authSource=$asrc" ;; esac ;; esac
   newq="${newq:+$newq&}directConnection=true"
   printf 'mongodb://%s%s%s?%s' "$cred" "$hp" "$path" "$newq"
 }
@@ -879,7 +884,7 @@ produce_host_facts() {
     schedtext="${schedtext}${dev}	$(cat "$q" 2>/dev/null)	$(cat "$SYS_BLOCK/$dev/queue/read_ahead_kb" 2>/dev/null)	${dmname}	${dmdisk}
 "
   done
-  port="$(connected_port)"
+  port="$(hp_port "$HOSTNAME_S")"; [ -n "$port" ] || port="$(connected_port)"
   pid="$(find_mongod_pid_by_port "$port" 2>/dev/null)"
   [ -n "$pid" ] && limits="$(grep -E 'Max cpu time|Max file size|Max address space|Max locked memory|Max open files|Max resident set|Max processes' "/proc/$pid/limits" 2>/dev/null)"
   if [ -n "$pid" ] && [ -r "/proc/$pid/numa_maps" ]; then
@@ -1045,8 +1050,9 @@ C.edition = EDITION(TRY(() => admin.runCommand({ buildInfo: 1 }), {}));
 let usersRes = null, usersScope = "all databases", usersErr = null;
 try { usersRes = admin.runCommand({ usersInfo: { forAllDBs: true } }); }
 catch (e) {
+  DENIED(e);
   usersScope = "admin only";
-  try { usersRes = admin.runCommand({ usersInfo: 1 }); } catch (e2) { usersErr = String(e2.message || e2); }
+  try { usersRes = admin.runCommand({ usersInfo: 1 }); } catch (e2) { DENIED(e2); usersErr = String(e2.message || e2); }
 }
 const listed = TRY(() => admin.runCommand({ listDatabases: 1, nameOnly: true }).databases.map(d => d.name), ["admin"]);
 const dbSet = new Set(Array.isArray(listed) ? listed : ["admin"]);
@@ -1101,7 +1107,7 @@ produce_schema() {
   MDB_SCHEMA_MAX="$SCHEMA_MAX_COLLECTIONS" mdb_run_js <<'JS'
 const SYS = ["admin", "local", "config"];
 const MAXC = Number(process.env.MDB_SCHEMA_MAX) || 2000;
-let seenStats = 0, seenIdx = 0, skipStats = 0, skipIdx = 0, checked = 0;
+let seenStats = 0, seenIdx = 0, skipStats = 0, skipIdx = 0, failStats = 0, failIdx = 0, checked = 0;
 const tick = () => { checked++; if (checked % 100 === 0) PROGRESS("\n  schema: " + checked + " collections checked"); };
 const out = { collected_at: new Date().toISOString() };
 const dbs = TRY(() => admin.runCommand({ listDatabases: 1 }).databases, []);
@@ -1154,7 +1160,7 @@ top.forEach(d => {
     if (seenStats >= MAXC) { skipStats++; return; }
     seenStats++; tick();
     const st = TRY(() => sdb.getCollection(n).stats(), null);
-    if (!st) return;
+    if (!st) { failStats++; return; }
     cstats.push({ ns: st.ns, size: st.size, count: st.count, avgObjSize: st.avgObjSize,
       storageSize: st.storageSize, capped: st.capped, nindexes: st.nindexes, totalIndexSize: st.totalIndexSize });
     if (st.capped) capped.push({ ns: st.ns, maxSize: st.maxSize, max: st.max });
@@ -1200,7 +1206,7 @@ userDbs.forEach(d => {
     if (seenIdx >= MAXC) { skipIdx++; return; }
     seenIdx++; tick();
     const all = TRY(() => sdb.getCollection(n).getIndexes(), null);
-    if (!Array.isArray(all)) return;
+    if (!Array.isArray(all)) { failIdx++; return; }
     const ns = d.name + "." + n;
     const idx = all.filter(i => i.name !== "_id_" && !i.hidden);
     idx.forEach((a, ia) => {
@@ -1230,7 +1236,8 @@ userDbs.forEach(d => {
 out.redundant_indexes = redundant;
 out.duplicate_indexes = duplicates;
 out.schema_limits = { max_collections: MAXC, stats_skipped: skipStats, index_skipped: skipIdx,
-  stats_checked: seenStats, index_checked: seenIdx, top_databases: top.length, databases: userDbs.length };
+  stats_checked: seenStats - failStats, stats_failed: failStats, index_checked: seenIdx - failIdx, index_failed: failIdx,
+  top_databases: top.length, databases: userDbs.length };
 if (skipStats || skipIdx)
   PROGRESS("\n  schema: over the cap of " + MAXC + " collections; " + skipStats + " + " + skipIdx +
            " skipped (--schema-max-collections)\n");
@@ -1238,9 +1245,24 @@ OUT(out);
 JS
 }
 
+DENIED_EXTRA=()
 denied_commands() {
-  [ -s "${MDB_TMP:-}/denied" ] || return 0
-  sort -u "$MDB_TMP/denied" | head -n 10 | paste -sd, - | sed 's/,/, /g'
+  local -a f=()
+  [ -s "${MDB_TMP:-}/denied" ] && f+=("$MDB_TMP/denied")
+  local x; for x in "${DENIED_EXTRA[@]}"; do [ -s "$x" ] && f+=("$x"); done
+  [ ${#f[@]} -gt 0 ] || return 0
+  sort -u "${f[@]}" | head -n 10 | paste -sd, - | sed 's/,/, /g'
+}
+say_denied() {
+  [ -n "$1" ] && [ "${DENIED_SHOWN:-0}" != 1 ] || return 0
+  DENIED_SHOWN=1
+  echo "${C_YELLOW}  ! the user may not run: $1. Those parts are missing from the bundle (README → Required privileges).${C_RESET}" >&2
+}
+tar_owner() {
+  TOWNER=()
+  [ "$REDACT" = "1" ] || return 0
+  case "$(tar --version 2>/dev/null)" in *GNU*) TOWNER=(--owner=0 --group=0 --numeric-owner) ;;
+    *) TOWNER=(--uid 0 --gid 0 --uname root --gname root) ;; esac
 }
 
 write_manifest() {
@@ -1357,7 +1379,7 @@ redact_workdir() {
     [...sets].sort((a, b) => b.length - a.length).forEach(n => {
       const r = "rs-" + crypto.createHash("sha256").update((process.env.MDB_RD_SALT || "") + "set:" + n).digest("hex").slice(0, 12);
       res.push([new RegExp("(\"(?:" + keyAlt + ")\"\\s*:\\s*\")" + esc(n) + "(?=[\"/])", "g"), "$1" + r]);
-      res.push([new RegExp("(\"--replSet\"\\s*,\\s*\"|\"--replSet=)" + esc(n) + "(?=[\"/])", "g"), "$1" + r]);
+      res.push([new RegExp("(\"--(?:replSet|configdb)\"\\s*,\\s*\"|\"--(?:replSet|configdb)=)" + esc(n) + "(?=[\"/])", "g"), "$1" + r]);
     });
     for (const p of files) {
       let s = read(p);
@@ -1382,17 +1404,10 @@ make_bundle() {
       [ -n "$orig" ] && name="${name//"$(sanitize_tag "$orig")"/$red}"
     done <<< "$map"
   fi
-  local path="$root/$name" towner=()
-  if [ "$REDACT" = "1" ]; then
-    case "$(tar --version 2>/dev/null)" in *GNU*) towner=(--owner=0 --group=0 --numeric-owner) ;;
-      *) towner=(--uid 0 --gid 0 --uname root --gname root) ;; esac
-  fi
-  COPYFILE_DISABLE=1 tar "${towner[@]}" -czf "$path" -C "$dir" . || return 1
-  local den; den="$(denied_commands)"
-  if [ -n "$den" ] && [ "${DENIED_SHOWN:-0}" != 1 ]; then
-    DENIED_SHOWN=1
-    echo "${C_YELLOW}  ! the user may not run: $den. Those parts are missing from the bundle (README → Required privileges).${C_RESET}" >&2
-  fi
+  local path="$root/$name"
+  tar_owner
+  COPYFILE_DISABLE=1 tar "${TOWNER[@]}" -czf "$path" -C "$dir" . || return 1
+  say_denied "$(denied_commands)"
   echo "$path"
 }
 
@@ -2042,7 +2057,7 @@ _timeseries_main() {
   SAMPLER_PID=""; OS_PIDS=()
   local os_artifacts=""
   if [ "$TS_STOP" != "1" ]; then
-  ( MDB_URI="$(single_member_uri)" "$MONGOSH" --nodb --quiet --file "$sfile" >>"$ndjson" 2>>"$MDB_TMP/mongosh.err" ) &
+  ( MDB_URI="$(single_member_uri)" MDB_DENIED_FILE="$MDB_TMP/denied" "$MONGOSH" --nodb --quiet --file "$sfile" >>"$ndjson" 2>>"$MDB_TMP/mongosh.err" ) &
   SAMPLER_PID=$!
 
   if os_tool_present vmstat;  then os_collect_vmstat  "$iv" "$work/os_vmstat.ndjson" & OS_PIDS+=("$!"); fi
@@ -2126,7 +2141,7 @@ _ts_late_member() {
   printf '%s\n' "$HOSTNAME_S" "$SERVER_VERSION" "$TOPOLOGY" "$STORAGE_ENGINE" "$FCV" \
     "$(( SECONDS - t0 ))" > "$w/meta"
   _write_sampler_js "$w/sampler.js" "$iv" "$left"
-  MDB_URI="$MDB_URI" exec "$MONGOSH" --nodb --quiet --file "$w/sampler.js" \
+  MDB_URI="$MDB_URI" MDB_DENIED_FILE="$MDB_TMP/denied" exec "$MONGOSH" --nodb --quiet --file "$w/sampler.js" \
     >>"$w/server_status.ndjson" 2>>"$MDB_TMP/mongosh.err"
 }
 
@@ -2168,7 +2183,7 @@ run_ts_all_members() {
     MDB_URI="${muris[$i]}" produce_checks     > "$w/checks.json"
     [ -s "$w/parameters.json" ] || echo '{"error": "parameters not collected from this member"}' > "$w/parameters.json"
     [ -s "$w/checks.json" ]     || echo '{"error": "checks not collected from this member"}' > "$w/checks.json"
-    ( MDB_URI="${muris[$i]}" "$MONGOSH" --nodb --quiet --file "$sfile" >>"$w/server_status.ndjson" 2>>"$MDB_TMP/mongosh.err" ) &
+    ( MDB_URI="${muris[$i]}" MDB_DENIED_FILE="$MDB_TMP/denied" "$MONGOSH" --nodb --quiet --file "$sfile" >>"$w/server_status.ndjson" 2>>"$MDB_TMP/mongosh.err" ) &
     SAMPLER_PIDS+=("$!")
     works+=("$w"); tags+=("$(sanitize_tag "$HOSTNAME_S")")
     hosts+=("$HOSTNAME_S"); vers+=("$SERVER_VERSION"); topos+=("$TOPOLOGY"); stores+=("$STORAGE_ENGINE"); fcvs+=("$FCV")
@@ -2830,7 +2845,8 @@ drain_input() {
 menu_audit() {
   local tag="$1" d f; d="$(session_dir)"; mkdir -p "$d"; f="$d/$tag.json"
   busy_begin "running the $tag audit on the cluster"
-  local prc
+  local prc n0=0
+  [ -s "$MDB_TMP/denied" ] && n0="$(wc -l < "$MDB_TMP/denied" | tr -d ' ')"
   if [ "$tag" = security ]; then produce_security > "$f.tmp"; else produce_schema > "$f.tmp"; fi
   prc=$?
   busy_end
@@ -2840,6 +2856,9 @@ menu_audit() {
   fi
   if [ -s "$f.tmp" ]; then
     mv "$f.tmp" "$f"; state_set "last_$tag=$(now_short)"
+    rm -f "$d/.$tag.denied"
+    [ -s "$MDB_TMP/denied" ] && tail -n +"$(( n0 + 1 ))" "$MDB_TMP/denied" > "$d/.$tag.denied"
+    [ -s "$d/.$tag.denied" ] || rm -f "$d/.$tag.denied"
     echo "${C_GREEN}  saved:${C_RESET} $f (goes into the bundle at [8])" >&2
   else
     rm -f "$f.tmp"; echo "${C_YELLOW}  the $tag audit returned nothing${C_RESET}" >&2; return 1
@@ -2959,7 +2978,7 @@ menu_finalize() {
   fi
   more="$(printf '%s' "$more" | tr '\n' ';')"; more="${more%;}"
   state_set "last_packaged=$path" "last_packaged_items=${items:-time-series}" "last_packaged_at=$(now_short)"
-  [ -n "$items" ] && rm -f "$(session_dir)/security.json" "$(session_dir)/schema.json"
+  [ -n "$items" ] && rm -f "$(session_dir)/security.json" "$(session_dir)/schema.json" "$(session_dir)/.security.denied" "$(session_dir)/.schema.denied"
   if [ "$ot_failed" -eq 0 ]; then rm -rf "$(session_dir)/oneshot"
   else echo "${C_YELLOW}  ! a one-time bundle was not written; the one-time collection is kept for [8]${C_RESET}" >&2; fi
   local tsb; tsb="$(state_get ts_bundles)"
@@ -2991,12 +3010,24 @@ artifacts_csv() {
 }
 repack_bundle() {
   local bundle="$1" src="$2"; shift 2
-  local w csv; w="$(mktemp -d "$MDB_TMP/repack.XXXXXX")" || return 1
+  local w csv a item den=""; w="$(mktemp -d "$MDB_TMP/repack.XXXXXX")" || return 1
   tar -xzf "$bundle" -C "$w" || return 1
-  add_session_to_dir "$w" "$src" "$@"
+  if [ "$REDACT" = "1" ]; then
+    a="$(mktemp -d "$MDB_TMP/repack_add.XXXXXX")" || return 1
+    add_session_to_dir "$a" "$src" "$@"
+    redact_workdir "$a" >/dev/null || { echo "mongodb_collector: --redact failed; $bundle not changed" >&2; return 1; }
+    cp "$a"/* "$w/" || return 1
+  else
+    add_session_to_dir "$w" "$src" "$@"
+  fi
+  local -a dfiles=()
+  for item in "$@"; do [ -s "$src/.$item.denied" ] && dfiles+=("$src/.$item.denied"); done
+  [ ${#dfiles[@]} -gt 0 ] && den="$(sort -u "${dfiles[@]}" | head -n 10 | paste -sd, - | sed 's/,/, /g')"
   csv="$(artifacts_csv "$w")"
-  rewrite_artifacts "$w/manifest.json" "$csv" || return 1
-  ( cd "$w" && COPYFILE_DISABLE=1 tar -czf "$bundle.tmp" . ) && mv "$bundle.tmp" "$bundle"
+  rewrite_artifacts "$w/manifest.json" "$csv" "$den" || return 1
+  tar_owner
+  ( cd "$w" && COPYFILE_DISABLE=1 tar "${TOWNER[@]}" -czf "$bundle.tmp" . ) && mv "$bundle.tmp" "$bundle" || return 1
+  say_denied "$den"
 }
 auto_pack_session() {
   local bundle="$1" items audits
@@ -3010,15 +3041,23 @@ auto_pack_session() {
   [ ${#audit_list[@]} -gt 0 ] && { repack_bundle "$bundle" "$(session_dir)" "${audit_list[@]}" || return 1; }
   case " $items " in *" one-time "*) bundle_one_time | while IFS= read -r b; do echo "one-time bundle: $b" >&2; done ;; esac
   state_set "last_packaged=$bundle" "last_packaged_items=$items" "last_packaged_at=$(now_short)"
-  rm -f "$(session_dir)/security.json" "$(session_dir)/schema.json"
+  rm -f "$(session_dir)/security.json" "$(session_dir)/schema.json" "$(session_dir)/.security.denied" "$(session_dir)/.schema.denied"
   rm -rf "$(session_dir)/oneshot"
 }
 rewrite_artifacts() {
   local err=/dev/null; [ -d "${MDB_TMP:-}" ] && err="$MDB_TMP/mongosh.err"
-  MDB_MF_FILE="$1" MDB_MF_ARTIFACTS="$2" "$MONGOSH" --nodb --quiet --eval '
+  MDB_MF_FILE="$1" MDB_MF_ARTIFACTS="$2" MDB_MF_DENIED="${3:-}" "$MONGOSH" --nodb --quiet --eval '
     const E = process.env, fs = require("fs");
     const m = JSON.parse(fs.readFileSync(E.MDB_MF_FILE, "utf8"));
     m.artifacts = (E.MDB_MF_ARTIFACTS || "").split(",").filter(a => a).map(a => ({ name: a, schema_version: 1 }));
+    if (E.MDB_MF_DENIED) {    // merged into the one missing_privileges warning
+      const P = "missing_privileges:not allowed: ";
+      if (!Array.isArray(m.warnings)) m.warnings = [];
+      const i = m.warnings.findIndex(w => typeof w === "string" && w.startsWith(P));
+      const have = i < 0 ? [] : m.warnings[i].slice(P.length).split(", ");
+      const w = P + [...new Set(have.concat(E.MDB_MF_DENIED.split(", ")))].filter(x => x).sort().join(", ");
+      if (i < 0) m.warnings.push(w); else m.warnings[i] = w;
+    }
     fs.writeFileSync(E.MDB_MF_FILE + ".tmp", JSON.stringify(m, null, 2) + "\n");
   ' 2>>"$err" && mv "$1.tmp" "$1" || { rm -f "$1.tmp"; echo "mongodb_collector: could not update $1" >&2; return 1; }
 }
@@ -3027,9 +3066,12 @@ bundle_session() {
   local w mode ts tag path; w="$(mktemp -d "$MDB_TMP/session.XXXXXX")" || return 1
   add_session_to_dir "$w" "$src" "$@"
   case " $* " in *" one-time "*) mode=oneshot ;; *" schema "*) mode=schema ;; *) mode=security ;; esac
-  write_manifest "$w/manifest.json" "$mode" "$(artifacts_csv "$w")" "" || return 1
+  local item; DENIED_EXTRA=()
+  for item in "$@"; do DENIED_EXTRA+=("$src/.$item.denied"); done
+  write_manifest "$w/manifest.json" "$mode" "$(artifacts_csv "$w")" "" || { DENIED_EXTRA=(); return 1; }
   ts="$(timestamp)"; tag="$(sanitize_tag "$HOSTNAME_S")"
-  path="$(make_bundle "mongodb_collector_${mode}_${tag}_${ts}.tar.gz" "$w")" || return 1
+  path="$(make_bundle "mongodb_collector_${mode}_${tag}_${ts}.tar.gz" "$w")" || { DENIED_EXTRA=(); return 1; }
+  DENIED_EXTRA=()
   echo "$path"
 }
 

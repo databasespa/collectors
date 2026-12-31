@@ -58,7 +58,7 @@ Run `./mongodb_collector.sh --help` for every option.
 | `pair` | Snapshot 1 now and snapshot 2 after a wait (default 24 h, 1 min to 7 days). Rates come from the difference between the two. A detached process takes snapshot 2, so you can quit after it starts. |
 | `timeseries` | Samples `serverStatus` at a fixed interval (default 60 s, 20 s to 10 min) in a detached runner, so closing the terminal or losing SSH does not stop it. Each sample also records the oplog window. |
 | `security` | Security audit: authorization, users and roles, bind addresses, TLS. |
-| `schema` | Schema audit: the 10 largest databases with their largest collections, unused indexes and collections near the index limit; redundant and duplicate indexes in every database. Views and `system.*` collections are left out of every count and size. |
+| `schema` | Schema audit: the 10 largest databases with their largest collections, unused indexes and collections near the index limit; redundant and duplicate indexes in every database, up to `--schema-max-collections` collections (`schema_limits` in `schema.json` says how many were checked). Views and `system.*` collections are left out of every count and size, except `system.buckets.*`, which holds a time-series collection's data. |
 
 Ctrl-C (or `[8]` in the menu) stops a time-series and writes its bundle.
 `./mongodb_collector.sh --attach=<PID>` opens the menu for a running
@@ -163,7 +163,7 @@ commands the user may not run, and the bundle's manifest records them. With
 | `--attach=PID` | Open the menu for a running time-series or a waiting pair |
 | `--output-dir=PATH` | Where bundles are written (default: current directory) |
 | `--ignore-users=CSV` | Users left out of the security audit |
-| `--redact` | Replace every host name with `host-<salted sha256 prefix>` and every replica-set name with `rs-<salted sha256 prefix>` in all bundle files and names; the archive owner becomes `root` (user, database and collection names and paths stay) |
+| `--redact` | Replace every host name with `host-<salted sha256 prefix>` and every replica-set name with `rs-<salted sha256 prefix>` in all bundle files and names; the files inside the archive are recorded as owned by `root` (the `.tar.gz` file itself stays yours; user, database and collection names and paths stay) |
 | `--js-timeout=TIME` | Stop any one collection step after TIME (default `30m`) |
 | `--schema-max-collections=N` | Schema audit: at most N collections per pass (default 2000) |
 | `--skip-missing-tools` | Continue without the optional OS tools in non-interactive runs |
